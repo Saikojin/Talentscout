@@ -12,32 +12,32 @@ name: TalentScout Scheduled Scour & Email Digest
 # of repository inactivity.
 on:
   schedule:
-    - cron: '47 14 * * *'
-    - cron: '47 20 * * *'
-    - cron: '47 4 * * *'
+    - cron: "47 14 * * *"
+    - cron: "47 20 * * *"
+    - cron: "47 4 * * *"
   workflow_dispatch:
     inputs:
       mode:
-        description: 'Crawler scope mode'
+        description: "Crawler scope mode"
         required: true
-        default: 'fast'
+        default: "full"
         type: choice
         options:
           - fast
           - ats-only
           - full
       time_budget:
-        description: 'Soft time budget per profile in minutes (0 = unlimited)'
+        description: "Soft time budget per profile in minutes (0 = unlimited)"
         required: false
-        default: '20'
+        default: "20"
         type: string
       dry_run:
-        description: 'Dry run (do not persist DB cache or send emails)'
+        description: "Dry run (do not persist DB cache or send emails)"
         required: false
         default: false
         type: boolean
       send_email:
-        description: 'Send SMTP digest emails after packaging'
+        description: "Send SMTP digest emails after packaging"
         required: false
         default: true
         type: boolean
@@ -58,7 +58,7 @@ jobs:
     timeout-minutes: 60
 
     env:
-      PYTHONUNBUFFERED: '1'
+      PYTHONUNBUFFERED: "1"
       # Secrets (configure under Settings -> Secrets and variables -> Actions)
       SMTP_HOST: ${{ secrets.SMTP_HOST }}
       SMTP_PORT: ${{ secrets.SMTP_PORT }}
@@ -78,8 +78,8 @@ jobs:
       - name: Set up Python 3.11
         uses: actions/setup-python@v5
         with:
-          python-version: '3.11'
-          cache: 'pip'
+          python-version: "3.11"
+          cache: "pip"
 
       - name: Install Python dependencies
         run: |
