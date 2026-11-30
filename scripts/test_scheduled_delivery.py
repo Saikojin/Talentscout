@@ -408,3 +408,63 @@ def test_dedup_across_rotated_linkedin_urls_delivery_and_import(isolated_db, tmp
     assert again["skipped_duplicate"] == 2
 
 
+def test_daily_digest_includes_24h_domain_coverage_and_problem_domains(isolated_db, tmp_path):
+    active = profile_mod.get_active_profile()
+    pid = active["id"]
+
+    # Seed crawl_domains and simulate incremental domain completions + 1 blocked problem domain
+    sid = db_mod.add_site("BuiltIn", "https://builtin.com/jobs?search={search_term}", ".card", "h2", ".co", "a")
+    db_mod.add_search_config(sid, ["QA"], ["Seattle"], {})
+    sid2 = db_mod.add_site("Indeed", "https://www.indeed.com/jobs?q={search_term}", ".card", "h2", ".co", "a")
+    db_mod.add_search_config(sid2, ["QA"], ["Seattle"], {})
+    db_mod.sync_crawl_domains()
+
+    d1 = db_mod.claim_next_domain(allowed_kinds=["job_board"], target_domain="board:builtin.com")
+    db_mod.complete_domain(d1["domain_key"], duration_sec=45.0, discovered_count=30, passed_count=2, run_id="slice-1")
+    d2 = db_mod.claim_next_domain(allowed_kinds=["job_board"], target_domain="board:indeed.com")
+    db_mod.defer_domain_with_backoff(d2["domain_key"], "HTTP 403 Cloudflare Challenge", duration_sec=12.0, block_count=4, run_id="slice-2")
+
+    j1 = db_mod.add_job(
+        title="Staff QA Automation",
+        company="BuiltIn Co",
+        url="https://builtin.com/job/999",
+        site_source="BuiltIn",
+        score=82,
+        score_profile_id=pid,
+        location="Seattle, WA",
+        description="Senior QA automation with Python and Playwright.",
+    )
+    assert j1 is not None
+
+    cov = db_mod.get_24h_coverage_summary(hours=24)
+    jobs = db_mod.get_undelivered_jobs_for_profile(pid, min_score=40, limit=100)
+    zip_path, manifest = build_profile_package(
+        profile=active,
+        jobs=jobs,
+        run_id="daily-2026-11-30",
+        out_dir=str(tmp_path),
+        coverage_summary=cov,
+    )
+    assert manifest["coverage_24h"]["domains_completed_window"] == 1
+    assert manifest["coverage_24h"]["domains_blocked_window"] == 1
+    assert manifest["coverage_24h"]["problem_domains"][0]["domain_key"] == "board:indeed.com"
+
+    msg = build_digest_email(
+        profile=active,
+        jobs=jobs,
+        zip_path=zip_path,
+        manifest=manifest,
+        sender_email="bot@example.com",
+        recipient_email="user@example.com",
+    )
+    plain_body = msg.get_body(preferencelist=("plain",)).get_content()
+    html_body = msg.get_body(preferencelist=("html",)).get_content()
+    assert "Crawl Coverage (last 24h)" in plain_body
+    assert "board:indeed.com" in plain_body
+    assert "HTTP 403 Cloudflare Challenge" in plain_body
+    assert "Crawl Coverage (Last 24h)" in html_body
+    assert "Problem Domains" in html_body
+    assert "board:indeed.com" in html_body
+
+
+

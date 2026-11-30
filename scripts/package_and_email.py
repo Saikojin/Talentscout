@@ -30,6 +30,7 @@ if BASE_DIR not in sys.path:
 
 from scripts.ci_bootstrap import mask_email
 from scripts.database import (
+    get_24h_coverage_summary,
     get_profile_delivery_stats,
     get_undelivered_jobs_for_profile,
     record_profile_deliveries,
@@ -151,6 +152,7 @@ def build_profile_package(
     run_id: str,
     out_dir: str,
     telemetry_path: Optional[str] = None,
+    coverage_summary: Optional[dict] = None,
 ) -> Tuple[str, dict]:
     """
     Build a portable .zip data package for a profile's newly discovered jobs.
@@ -179,6 +181,8 @@ def build_profile_package(
             "descriptions_included": include_descriptions,
             "files": ["manifest.json"],
         }
+        if coverage_summary:
+            manifest["coverage_24h"] = coverage_summary
 
         with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
             if "json" in formats:
@@ -254,6 +258,28 @@ def build_digest_email(
         plain_lines.append(f"  {job['url']}")
     if len(export_jobs) > 15:
         plain_lines.append(f"\n...and {len(export_jobs) - 15} more inside the attached ZIP package.")
+
+    coverage = manifest.get("coverage_24h") or {}
+    has_coverage = bool(coverage.get("runs_count") or coverage.get("queue_totals"))
+    if has_coverage:
+        wh = coverage.get("window_hours", 24)
+        by_kind = coverage.get("by_kind_completed_window") or {}
+        kind_parts = ", ".join(f"{k}: {v}" for k, v in sorted(by_kind.items())) or "none"
+        plain_lines.extend([
+            "",
+            f"--- Crawl Coverage (last {wh}h) ---",
+            f"Domains completed: {coverage.get('domains_completed_window', 0)} ({kind_parts})",
+            f"Checkpointed in-progress: {coverage.get('domains_checkpointed_window', 0)} | Blocked/deferred: {coverage.get('domains_blocked_window', 0)}",
+            f"Total discovered: {coverage.get('discovered_window', 0)} | Passed filter: {coverage.get('passed_window', 0)}",
+        ])
+        probs = coverage.get("problem_domains") or []
+        if probs:
+            plain_lines.append("Problem domains needing attention:")
+            for p in probs[:5]:
+                plain_lines.append(
+                    f"  * {p.get('domain_key')} ({p.get('consecutive_failures', 0)} failures): {p.get('last_error') or 'Blocked'}"
+                )
+
     plain_lines.extend([
         "",
         f"Attached package: {os.path.basename(zip_path)}",
@@ -294,6 +320,34 @@ def build_digest_email(
         else "<p style='color:#8b949e;'>No new qualifying roles matched this run window.</p>"
     )
 
+    coverage_html = ""
+    if has_coverage:
+        wh = int(coverage.get("window_hours", 24))
+        by_kind = coverage.get("by_kind_completed_window") or {}
+        kind_summary = ", ".join(f"{html.escape(str(k))}: {int(v)}" for k, v in sorted(by_kind.items())) or "none"
+        probs = coverage.get("problem_domains") or []
+        prob_items = ""
+        if probs:
+            li_rows = "".join(
+                f"<li style='margin:2px 0;'><code>{html.escape(str(p.get('domain_key', '')))}</code> "
+                f"({int(p.get('consecutive_failures', 0))}x) — {html.escape(str(p.get('last_error') or 'Blocked')[:120])}</li>"
+                for p in probs[:5]
+            )
+            prob_items = (
+                "<div style='margin-top:8px;color:#f85149;font-weight:600;'>Problem Domains (Needs Config / Attention):</div>"
+                f"<ul style='margin:4px 0 0 18px;padding:0;color:#c9d1d9;'>{li_rows}</ul>"
+            )
+        coverage_html = (
+            "<div style='margin-top:16px;padding:12px;background:#0d1117;border:1px solid #30363d;border-radius:6px;font-size:12px;color:#8b949e;'>"
+            f"<div style='color:#e6edf3;font-weight:600;margin-bottom:4px;'>Crawl Coverage (Last {wh}h)</div>"
+            f"<div>Completed domains: <strong style='color:#e6edf3;'>{int(coverage.get('domains_completed_window', 0))}</strong> ({kind_summary}) · "
+            f"Checkpointed: <strong style='color:#e6edf3;'>{int(coverage.get('domains_checkpointed_window', 0))}</strong> · "
+            f"Blocked: <strong style='color:#e6edf3;'>{int(coverage.get('domains_blocked_window', 0))}</strong></div>"
+            f"<div style='margin-top:4px;'>Discovered: {int(coverage.get('discovered_window', 0))} · Passed filter: {int(coverage.get('passed_window', 0))}</div>"
+            f"{prob_items}"
+            "</div>"
+        )
+
     html_body = f"""<!DOCTYPE html>
 <html>
 <body style="margin:0;padding:20px;background:#0d1117;color:#e6edf3;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif;">
@@ -305,6 +359,7 @@ def build_digest_email(
       Run: <code>{html.escape(str(run_id))}</code>
     </p>
     {table_block}
+    {coverage_html}
     <div style="margin-top:20px;padding:12px;background:#0d1117;border:1px solid #30363d;border-radius:6px;font-size:12px;color:#8b949e;">
       <div><strong style="color:#e6edf3;">Attached Package:</strong> <code>{html.escape(os.path.basename(zip_path))}</code> ({manifest.get('package_bytes', 0):,} bytes)</div>
       <div style="margin-top:6px;">Import locally into SQLite: <code>python scripts/import_package.py {html.escape(os.path.basename(zip_path))}</code></div>
@@ -457,6 +512,7 @@ def run_packaging_and_delivery(
     sync_env: bool = True,
     dry_run: bool = False,
     skip_email: bool = False,
+    coverage_hours: int = 24,
 ) -> List[dict]:
     """Orchestrate packaging and SMTP delivery across one or all delivery-enabled profiles."""
     if sync_env:
@@ -469,6 +525,7 @@ def run_packaging_and_delivery(
     )
     profiles = _resolve_target_profiles(profile_arg)
     smtp_cfg = load_smtp_config_from_env()
+    coverage_summary = get_24h_coverage_summary(hours=coverage_hours)
     results: List[dict] = []
 
     for prof in profiles:
@@ -509,6 +566,7 @@ def run_packaging_and_delivery(
             run_id=resolved_run_id,
             out_dir=out_dir,
             telemetry_path=telemetry_path,
+            coverage_summary=coverage_summary,
         )
         entry["package_path"] = zip_path
         entry["package_bytes"] = manifest["package_bytes"]
@@ -572,6 +630,7 @@ def main(args=None):
     parser.add_argument("--no-sync-env", action="store_true", help="Do not sync TALENTSCOUT_PROFILES_JSON / RECIPIENT_EMAIL before running.")
     parser.add_argument("--dry-run", action="store_true", help="Build .zip package(s) without sending SMTP emails or recording deliveries.")
     parser.add_argument("--skip-email", action="store_true", help="Build .zip package(s) without sending SMTP emails.")
+    parser.add_argument("--coverage-hours", type=int, default=24, help="Lookback window in hours for domain crawl coverage summary (default: 24).")
     cli_args = parser.parse_args(args)
 
     summary = run_packaging_and_delivery(
@@ -582,6 +641,7 @@ def main(args=None):
         sync_env=not cli_args.no_sync_env,
         dry_run=cli_args.dry_run,
         skip_email=cli_args.skip_email,
+        coverage_hours=cli_args.coverage_hours,
     )
     print(json.dumps(summary, indent=2))
 

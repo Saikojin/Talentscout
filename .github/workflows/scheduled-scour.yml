@@ -1,71 +1,68 @@
-name: TalentScout Scheduled Scour & Email Digest
+name: TalentScout Incremental Single-Domain Scour
 
-# Runs 3x daily aligned with Pacific Standard Time (UTC-8), scheduled on an
-# off-peak minute (:47) rather than :00 to avoid GitHub Actions top-of-the-hour
-# cron queue congestion and dropped triggers:
-#   - ~06:47–07:00 PST (07:47–08:00 PDT) -> 14:47 UTC
-#   - ~12:47–13:00 PST (13:47–14:00 PDT) -> 20:47 UTC
-#   - ~20:47–21:00 PST (21:47–22:00 PDT) -> 04:47 UTC (next UTC day)
+# Runs hourly on an off-peak minute (:17) to avoid GitHub Actions :00 queue
+# congestion. Each run crawls strictly ONE domain at a time (pages 1-5, 1-tab
+# polite pace, generous 60s nav / 45s JD timeouts), committing results and
+# checkpointing SQLite `crawl_domains` state into GitHub Actions Cache.
 #
-# Note: GitHub Actions only executes `schedule` triggers from the repository's
-# default branch (`main`) and automatically pauses cron schedules after 60 days
-# of repository inactivity.
+# Emails are NOT sent per run; all newly discovered jobs accumulate in SQLite
+# and are sent once per day by `.github/workflows/daily-digest.yml`.
 on:
   schedule:
-    - cron: "47 14 * * *"
-    - cron: "47 20 * * *"
-    - cron: "47 4 * * *"
+    - cron: "17 * * * *"
   workflow_dispatch:
     inputs:
       mode:
-        description: "Crawler scope mode"
+        description: "Crawler scope mode (full = ATS + Job Boards + all direct companies)"
         required: true
         default: "full"
         type: choice
         options:
+          - full
           - fast
           - ats-only
-          - full
-      time_budget:
-        description: "Soft time budget per profile in minutes (0 = unlimited)"
+      max_pages:
+        description: "Max pages per query (default: 5 for pages 1-5)"
         required: false
-        default: "20"
+        default: "5"
+        type: string
+      time_budget:
+        description: "Soft time budget per slice in minutes (0 = unlimited)"
+        required: false
+        default: "35"
+        type: string
+      max_domains:
+        description: "Optional max domains to process in this slice (0 = unlimited within budget)"
+        required: false
+        default: "0"
+        type: string
+      target_domain:
+        description: "Optional specific domain or domain_key to inspect (e.g. 'builtin.com' or 'board:linkedin.com')"
+        required: false
+        default: ""
         type: string
       dry_run:
-        description: "Dry run (do not persist DB cache or send emails)"
+        description: "Dry run (do not mutate SQLite queue/jobs or save DB cache)"
         required: false
         default: false
-        type: boolean
-      send_email:
-        description: "Send SMTP digest emails after packaging"
-        required: false
-        default: true
         type: boolean
 
 permissions:
   contents: read
 
+# Shared writer lock with daily-digest.yml so cache saves never race on job_tracker.db
 concurrency:
-  group: talentscout-scheduled-scour
+  group: talentscout-db-writer
   cancel-in-progress: false
 
 jobs:
-  scour-and-deliver:
-    name: Scour, Package & Deliver
-    # Pin to ubuntu-24.04 so Playwright's nativeDeps map cleanly (libasound2t64)
-    # without breaking when ubuntu-latest advances to a newer Ubuntu LTS.
+  incremental-domain-scour:
+    name: Incremental Single-Domain Scour
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 55
 
     env:
       PYTHONUNBUFFERED: "1"
-      # Secrets (configure under Settings -> Secrets and variables -> Actions)
-      SMTP_HOST: ${{ secrets.SMTP_HOST }}
-      SMTP_PORT: ${{ secrets.SMTP_PORT }}
-      SMTP_USER: ${{ secrets.SMTP_USER }}
-      SMTP_PASS: ${{ secrets.SMTP_PASS }}
-      SMTP_FROM: ${{ secrets.SMTP_FROM }}
-      SMTP_SECURITY: ${{ secrets.SMTP_SECURITY }}
       RECIPIENT_EMAIL: ${{ secrets.RECIPIENT_EMAIL }}
       DELIVERY_MIN_SCORE: ${{ secrets.DELIVERY_MIN_SCORE }}
       DELIVERY_MAX_JOBS: ${{ secrets.DELIVERY_MAX_JOBS }}
@@ -86,12 +83,12 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt
 
-      - name: Install Playwright Chromium (fast / full modes)
+      - name: Install Playwright Chromium
         if: ${{ inputs.mode != 'ats-only' }}
         run: |
           playwright install chromium --with-deps
 
-      - name: Restore deduplication SQLite state from GitHub Actions Cache
+      - name: Restore SQLite state & domain queue from GitHub Actions Cache
         id: restore-db
         uses: actions/cache/restore@v4
         with:
@@ -100,53 +97,49 @@ jobs:
           restore-keys: |
             talentscout-db-
 
-      - name: Bootstrap SQLite & sync secret profiles
+      - name: Bootstrap SQLite, sync full company universe & profiles
         run: |
           python scripts/ci_bootstrap.py
 
-      - name: Run scheduled crawl per profile
+      - name: Run incremental single-domain thorough crawl
         shell: bash
         run: |
           MODE="${{ inputs.mode }}"
-          MODE="${MODE:-fast}"
+          MODE="${MODE:-full}"
+          MAX_PAGES="${{ inputs.max_pages }}"
+          MAX_PAGES="${MAX_PAGES:-5}"
           BUDGET="${{ inputs.time_budget }}"
-          BUDGET="${BUDGET:-20}"
+          BUDGET="${BUDGET:-35}"
+          MAX_DOMAINS="${{ inputs.max_domains }}"
+          MAX_DOMAINS="${MAX_DOMAINS:-0}"
+          TARGET_DOMAIN="${{ inputs.target_domain }}"
           DRY_RUN="${{ inputs.dry_run }}"
           DRY_RUN="${DRY_RUN:-false}"
 
           PROFILE_IDS=$(python scripts/ci_bootstrap.py --list-profile-ids)
-          echo "[*] Target profile IDs: ${PROFILE_IDS}"
+          PRIMARY_PID=$(echo "${PROFILE_IDS}" | awk '{print $1}')
+          echo "[*] Running incremental domain queue under primary profile ID: ${PRIMARY_PID} (mode=${MODE}, pages=1-${MAX_PAGES}, budget=${BUDGET}m)"
 
-          for PID in ${PROFILE_IDS}; do
-            echo "========================================"
-            echo "[*] Crawling for profile ID: ${PID} (mode=${MODE}, budget=${BUDGET}m)"
-            echo "========================================"
-
-            if [ "${DRY_RUN}" = "true" ]; then
-              python scripts/ingest_dreamwork.py --profile-id "${PID}" --days 2 --limit 25 --no-md --dry-run || echo "[!] DreamworkHQ ingestor returned non-zero (continuing)"
-              python scripts/auto_scour.py --profile "${PID}" --mode "${MODE}" --time-budget "${BUDGET}" --dry-run
-            else
-              python scripts/ingest_dreamwork.py --profile-id "${PID}" --days 2 --limit 25 --no-md || echo "[!] DreamworkHQ ingestor returned non-zero (continuing)"
-              python scripts/auto_scour.py --profile "${PID}" --mode "${MODE}" --time-budget "${BUDGET}"
-            fi
-          done
-
-      - name: Package new delta roles & send SMTP email digest
-        shell: bash
-        run: |
-          DRY_RUN="${{ inputs.dry_run }}"
-          DRY_RUN="${DRY_RUN:-false}"
-          SEND_EMAIL="${{ inputs.send_email }}"
-          SEND_EMAIL="${SEND_EMAIL:-true}"
-
-          ARGS=(--run-id "${GITHUB_RUN_ID}" --out-dir "logs/packages")
+          ARGS=(
+            --domain-queue
+            --profile "${PRIMARY_PID}"
+            --mode "${MODE}"
+            --max-pages "${MAX_PAGES}"
+            --time-budget "${BUDGET}"
+            --nav-timeout 60
+            --jd-timeout 45
+          )
+          if [ "${MAX_DOMAINS}" != "0" ] && [ -n "${MAX_DOMAINS}" ]; then
+            ARGS+=(--max-domains "${MAX_DOMAINS}")
+          fi
+          if [ -n "${TARGET_DOMAIN}" ]; then
+            ARGS+=(--domain "${TARGET_DOMAIN}")
+          fi
           if [ "${DRY_RUN}" = "true" ]; then
             ARGS+=(--dry-run)
-          elif [ "${SEND_EMAIL}" != "true" ]; then
-            ARGS+=(--skip-email)
           fi
 
-          python scripts/package_and_email.py "${ARGS[@]}"
+          python scripts/auto_scour.py "${ARGS[@]}"
 
       - name: Checkpoint SQLite WAL before cache save
         if: always()
@@ -158,14 +151,14 @@ jobs:
               conn.close()
               print('[*] SQLite WAL checkpoint complete.')"
 
-      - name: Save updated deduplication SQLite state to GitHub Actions Cache
+      - name: Save updated SQLite state & domain queue to GitHub Actions Cache
         if: ${{ always() && inputs.dry_run != true }}
         uses: actions/cache/save@v4
         with:
           path: job_tracker.db
           key: talentscout-db-${{ github.run_id }}
 
-      - name: Upload non-PII crawl telemetry artifact
+      - name: Upload non-PII per-domain crawl telemetry artifact
         if: always()
         uses: actions/upload-artifact@v4
         with:
@@ -174,15 +167,33 @@ jobs:
           if-no-files-found: ignore
           retention-days: 7
 
-      - name: Write run summary (privacy-safe)
+      - name: Write per-domain run summary (privacy-safe)
         if: always()
         shell: bash
         run: |
-          {
-            echo "## TalentScout Scheduled Run Summary"
-            echo "- **Run ID:** \`${GITHUB_RUN_ID}\`"
-            echo "- **Trigger:** \`${GITHUB_EVENT_NAME}\`"
-            echo "- **Mode:** \`${{ inputs.mode || 'fast' }}\`"
-            echo "- **Cache Restored:** \`${{ steps.restore-db.outputs.cache-hit || 'false' }}\`"
-            echo "- **Dry Run:** \`${{ inputs.dry_run || 'false' }}\`"
-          } >> "$GITHUB_STEP_SUMMARY"
+          python - <<'PY' >> "$GITHUB_STEP_SUMMARY"
+          import json, os
+
+          print("## TalentScout Incremental Domain Crawl Summary")
+          print(f"- **Run ID:** `{os.environ.get('GITHUB_RUN_ID', 'local')}`")
+          print(f"- **Trigger:** `{os.environ.get('GITHUB_EVENT_NAME', 'unknown')}`")
+          print("- **Mode:** `${{ inputs.mode || 'full' }}` (Pages 1-${{ inputs.max_pages || '5' }})")
+          print("- **Cache Restored:** `${{ steps.restore-db.outputs.cache-hit || 'false' }}`")
+          print("- **Dry Run:** `${{ inputs.dry_run || 'false' }}`")
+
+          path = "logs/scour_summary_latest.json"
+          if os.path.exists(path):
+              data = json.load(open(path, encoding="utf-8"))
+              reports = data.get("domain_reports") or []
+              if reports:
+                  print("\n### Domains Processed This Slice")
+                  print("| Domain | Kind | Outcome | Duration | Units | Discovered | Passed | Blocks | Note |")
+                  print("| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | --- |")
+                  for r in reports:
+                      note = (r.get("error") or "-").replace("|", "/")[:80]
+                      print(
+                          f"| `{r['domain_key']}` | {r['source_kind']} | **{r['outcome']}** | "
+                          f"{r['duration_sec']}s | {r['units_processed']}/{r['units_total']} | "
+                          f"{r['discovered']} | {r['passed']} | {r['blocks']} | {note} |"
+                      )
+          PY

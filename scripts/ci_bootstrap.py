@@ -17,7 +17,7 @@ BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if BASE_DIR not in sys.path:
     sys.path.append(BASE_DIR)
 
-from scripts.database import create_connection, init_db
+from scripts.database import create_connection, deduplicate_search_configs, init_db
 from scripts.profile import (
     get_delivery_enabled_profiles,
     list_profiles,
@@ -66,11 +66,19 @@ def bootstrap_ci_database(seed_companies: bool = True) -> dict:
         from scripts.migrate_jsons_to_db import migrate
         migrate()
         summary["seeded_sites"] = True
+    else:
+        # Ensure any newly added JSON sites/configs are synced idempotently and duplicates removed
+        from scripts.migrate_jsons_to_db import migrate
+        migrate()
 
-    if seed_companies and summary["companies_before"] == 0 and os.path.exists(os.path.join(BASE_DIR, "base_companies.json")):
+    summary["deduped_search_configs"] = deduplicate_search_configs()
+
+    base_companies_path = os.path.join(BASE_DIR, "base_companies.json")
+    if seed_companies and os.path.exists(base_companies_path):
         from scripts.ingest_companies import ingest_companies
-        ingest_companies()
-        summary["seeded_companies"] = True
+        comp_stats = ingest_companies(base_companies_path)
+        summary["seeded_companies"] = comp_stats.get("inserted", 0) > 0 or comp_stats.get("updated", 0) > 0
+        summary["company_sync"] = comp_stats
 
     synced = sync_profiles_from_env()
     delivery_profiles = get_delivery_enabled_profiles()
