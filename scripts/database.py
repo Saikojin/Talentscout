@@ -251,6 +251,55 @@ def init_db():
                 ON profile_deliveries(profile_id, job_id)
             """)
 
+            # Persistent single-domain crawl queue & per-run history
+            cursor.execute("""
+                CREATE TABLE IF NOT EXISTS crawl_domains (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    domain_key TEXT UNIQUE NOT NULL,
+                    display_name TEXT NOT NULL,
+                    domain TEXT NOT NULL,
+                    source_kind TEXT NOT NULL,
+                    priority_tier INTEGER NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'pending',
+                    cursor_json TEXT,
+                    last_started_at TEXT,
+                    last_completed_at TEXT,
+                    next_eligible_at TEXT,
+                    last_duration_sec REAL DEFAULT 0,
+                    last_discovered_count INTEGER DEFAULT 0,
+                    last_passed_count INTEGER DEFAULT 0,
+                    last_block_count INTEGER DEFAULT 0,
+                    last_error TEXT,
+                    consecutive_failures INTEGER DEFAULT 0,
+                    total_completions INTEGER DEFAULT 0
+                )
+            """)
+            cursor.execute("""
+                CREATE INDEX IF NOT EXISTS idx_crawl_domains_schedule
+                ON crawl_domains(status, priority_tier, next_eligible_at, last_completed_at)
+            """)
+
+            cursor.execute("""
+                CREATE TABLE IF NOT EXISTS crawl_runs (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    run_id TEXT NOT NULL,
+                    domain_key TEXT NOT NULL,
+                    source_kind TEXT NOT NULL,
+                    started_at TEXT NOT NULL,
+                    finished_at TEXT NOT NULL,
+                    duration_sec REAL DEFAULT 0,
+                    outcome TEXT NOT NULL,
+                    discovered_count INTEGER DEFAULT 0,
+                    passed_count INTEGER DEFAULT 0,
+                    block_count INTEGER DEFAULT 0,
+                    error_summary TEXT
+                )
+            """)
+            cursor.execute("""
+                CREATE INDEX IF NOT EXISTS idx_crawl_runs_finished
+                ON crawl_runs(finished_at, domain_key)
+            """)
+
             # Enable WAL mode for better concurrency
             cursor.execute("PRAGMA journal_mode=WAL")
                 
@@ -371,16 +420,42 @@ def get_new_jobs():
 
 # --- Site Configuration CRUD Methods ---
 
-def add_site(name, search_url, job_card_selector, title_selector, company_selector, job_url_selector, location_selector=None):
+def add_site(
+    name,
+    search_url,
+    job_card_selector,
+    title_selector,
+    company_selector,
+    job_url_selector,
+    location_selector=None,
+    search_input_selector=None,
+    expand_button_selector=None,
+    is_career_directory=0,
+):
     conn = create_connection()
     site_id = None
     if conn is not None:
         try:
             cursor = conn.cursor()
             cursor.execute("""
-                INSERT INTO sites (name, search_url, job_card_selector, title_selector, company_selector, job_url_selector, location_selector)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
-            """, (name, search_url, job_card_selector, title_selector, company_selector, job_url_selector, location_selector))
+                INSERT INTO sites (
+                    name, search_url, job_card_selector, title_selector, company_selector,
+                    job_url_selector, location_selector, search_input_selector,
+                    expand_button_selector, is_career_directory
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """, (
+                name,
+                search_url,
+                job_card_selector,
+                title_selector,
+                company_selector,
+                job_url_selector,
+                location_selector,
+                search_input_selector,
+                expand_button_selector,
+                int(bool(is_career_directory)),
+            ))
             conn.commit()
             site_id = cursor.lastrowid
         except sqlite3.Error as e:
@@ -817,5 +892,629 @@ def get_profile_delivery_stats(profile_id):
         finally:
             conn.close()
     return stats
+
+
+def deduplicate_search_configs():
+    """
+    Idempotently remove duplicate rows in `search_configs` sharing the same `site_id`,
+    keeping the lowest id row for each site. Returns count of deleted duplicate rows.
+    """
+    conn = create_connection()
+    deleted = 0
+    if conn is not None:
+        try:
+            cursor = conn.cursor()
+            cursor.execute("""
+                DELETE FROM search_configs
+                WHERE id NOT IN (
+                    SELECT MIN(id) FROM search_configs GROUP BY site_id
+                )
+            """)
+            deleted = cursor.rowcount
+            conn.commit()
+        except sqlite3.Error as e:
+            print(f"Error deduplicating search_configs: {e}")
+        finally:
+            conn.close()
+    return deleted
+
+
+def upsert_companies_bulk(companies):
+    """
+    Fast, idempotent bulk insert/enrich of companies from JSON fixtures.
+    Inserts new companies by unique `careers_url` and backfills missing metadata
+    (ats_type, ats_url, selectors, website, tech_stack, industry_category, countries)
+    on existing rows without clobbering populated values.
+    Returns dict with inserted/updated counts.
+    """
+    import json
+
+    stats = {"inserted": 0, "updated": 0, "skipped": 0}
+    if not companies:
+        return stats
+
+    conn = create_connection()
+    if conn is None:
+        return stats
+
+    try:
+        cursor = conn.cursor()
+        now = datetime.datetime.now().isoformat()
+
+        cursor.execute("SELECT id, careers_url, ats_type, ats_url, job_card_selector FROM companies")
+        existing = {
+            row[1]: {"id": row[0], "ats_type": row[2], "ats_url": row[3], "job_card_selector": row[4]}
+            for row in cursor.fetchall()
+            if row[1]
+        }
+
+        to_insert = []
+        to_update = []
+
+        for c in companies:
+            if not isinstance(c, dict):
+                stats["skipped"] += 1
+                continue
+            cname = (c.get("name") or "").strip()
+            curl = (c.get("careers_url") or "").strip()
+            if not cname or not curl:
+                stats["skipped"] += 1
+                continue
+
+            ts = c.get("tech_stack")
+            ts_str = json.dumps(ts) if isinstance(ts, list) else ts
+            cnt = c.get("countries")
+            cnt_str = json.dumps(cnt) if isinstance(cnt, list) else cnt
+
+            ats_type = (c.get("ats_type") or "").strip() or None
+            ats_url = (c.get("ats_url") or "").strip() or None
+            card_sel = c.get("job_card_selector") or ""
+            title_sel = c.get("title_selector") or ""
+            comp_sel = c.get("company_selector") or ""
+            url_sel = c.get("job_url_selector") or ""
+            loc_sel = c.get("location_selector") or None
+            website = c.get("website") or None
+            industry = c.get("industry_category") or c.get("category") or None
+
+            if curl not in existing:
+                to_insert.append((
+                    cname, curl, card_sel, title_sel, comp_sel, url_sel,
+                    now, website, ats_type, ats_url, ts_str, industry, cnt_str, loc_sel
+                ))
+                existing[curl] = {"id": None, "ats_type": ats_type, "ats_url": ats_url, "job_card_selector": card_sel}
+            else:
+                cur_row = existing[curl]
+                needs_ats = (not cur_row.get("ats_type") and ats_type) or (not cur_row.get("ats_url") and ats_url)
+                needs_sel = not cur_row.get("job_card_selector") and card_sel
+                if cur_row.get("id") is not None and (needs_ats or needs_sel):
+                    to_update.append((
+                        ats_type or cur_row.get("ats_type"),
+                        ats_url or cur_row.get("ats_url"),
+                        card_sel or cur_row.get("job_card_selector") or "",
+                        title_sel,
+                        comp_sel,
+                        url_sel,
+                        loc_sel,
+                        website,
+                        ts_str,
+                        industry,
+                        cnt_str,
+                        cur_row["id"],
+                    ))
+
+        if to_insert:
+            cursor.executemany("""
+                INSERT OR IGNORE INTO companies (
+                    name, careers_url, job_card_selector, title_selector, company_selector,
+                    job_url_selector, date_added, website, ats_type, ats_url, tech_stack,
+                    industry_category, countries, location_selector
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """, to_insert)
+            stats["inserted"] = cursor.rowcount
+
+        if to_update:
+            cursor.executemany("""
+                UPDATE companies
+                SET ats_type = COALESCE(NULLIF(ats_type, ''), ?),
+                    ats_url = COALESCE(NULLIF(ats_url, ''), ?),
+                    job_card_selector = COALESCE(NULLIF(job_card_selector, ''), ?),
+                    title_selector = COALESCE(NULLIF(title_selector, ''), ?),
+                    company_selector = COALESCE(NULLIF(company_selector, ''), ?),
+                    job_url_selector = COALESCE(NULLIF(job_url_selector, ''), ?),
+                    location_selector = COALESCE(NULLIF(location_selector, ''), ?),
+                    website = COALESCE(NULLIF(website, ''), ?),
+                    tech_stack = COALESCE(NULLIF(tech_stack, ''), ?),
+                    industry_category = COALESCE(NULLIF(industry_category, ''), ?),
+                    countries = COALESCE(NULLIF(countries, ''), ?)
+                WHERE id = ?
+            """, to_update)
+            stats["updated"] = cursor.rowcount
+
+        conn.commit()
+    except sqlite3.Error as e:
+        print(f"Error in upsert_companies_bulk: {e}")
+    finally:
+        conn.close()
+    return stats
+
+
+# --- Persistent Single-Domain Crawl Queue Methods ---
+
+DEFAULT_TIER_REFRESH_HOURS = {
+    0: 12,  # ats_host (fast API harvesting)
+    1: 24,  # job_board (thorough pages 1-5)
+    2: 48,  # direct_company (long-tail ~8.5k company pages)
+}
+
+
+def _utc_now_iso():
+    return datetime.datetime.now(datetime.timezone.utc).isoformat()
+
+
+def _utc_offset_iso(hours):
+    return (datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(hours=float(hours))).isoformat()
+
+
+def _normalize_queue_domain(url_or_host):
+    raw = (url_or_host or "").strip()
+    if not raw:
+        return ""
+    if "://" in raw or raw.startswith("//"):
+        host = urlparse(raw).netloc.lower().strip()
+    else:
+        host = raw.lower().split("/")[0].strip()
+    if ":" in host:
+        host = host.split(":")[0]
+    if host.startswith("www."):
+        host = host[4:]
+    for root in ("linkedin.com", "indeed.com", "glassdoor.com", "ziprecruiter.com"):
+        if host.endswith("." + root) or host == root:
+            return root
+    return host
+
+
+def sync_crawl_domains(blacklist_set=None):
+    """
+    Idempotently populate `crawl_domains` from `search_configs JOIN sites` and `companies`.
+    Preserves existing progress/cursor/timestamps for already-known domains and inserts
+    any newly discovered domains across all 3 tiers:
+      - Tier 0: ats_host (`ats:<ats_type>`)
+      - Tier 1: job_board (`board:<normalized_domain>`)
+      - Tier 2: direct_company (`direct:<normalized_domain>`)
+    Returns dict with counts of inserted and total domains.
+    """
+    bl = {b.lower().strip() for b in (blacklist_set or set()) if b}
+
+    def _is_bl(dom, name=""):
+        if not bl:
+            return False
+        if dom:
+            if dom in bl or f"www.{dom}" in bl:
+                return True
+            parts = dom.split(".")
+            for i in range(1, len(parts) - 1):
+                if ".".join(parts[i:]) in bl:
+                    return True
+        if name and name.lower().strip() in bl:
+            return True
+        return False
+
+    conn = create_connection()
+    if conn is None:
+        return {"inserted": 0, "total": 0}
+
+    try:
+        conn.row_factory = sqlite3.Row
+        cursor = conn.cursor()
+
+        desired = {}  # domain_key -> (display_name, domain, source_kind, priority_tier)
+
+        # Tier 1: Job Boards from search_configs JOIN sites
+        cursor.execute("""
+            SELECT DISTINCT s.name, s.search_url
+            FROM search_configs c
+            JOIN sites s ON c.site_id = s.id
+            WHERE s.search_url IS NOT NULL AND TRIM(s.search_url) != ''
+        """)
+        for row in cursor.fetchall():
+            sname = (row["name"] or "").strip()
+            dom = _normalize_queue_domain(row["search_url"])
+            if not dom or _is_bl(dom, sname):
+                continue
+            dkey = f"board:{dom}"
+            if dkey not in desired:
+                desired[dkey] = (sname or dom, dom, "job_board", 1)
+
+        # Tier 0 (ATS) & Tier 2 (Direct Companies) from companies
+        known_ats = {
+            "greenhouse", "lever", "ashby", "workable", "smartrecruiters", "workday",
+            "teamtailor", "recruitee", "bamboohr", "breezy", "jobvite", "join", "personio",
+        }
+        cursor.execute("SELECT name, careers_url, ats_type, ats_url FROM companies")
+        for row in cursor.fetchall():
+            cname = (row["name"] or "").strip()
+            ats_type = (row["ats_type"] or "").strip().lower()
+            url = (row["ats_url"] or row["careers_url"] or "").strip()
+            dom = _normalize_queue_domain(url)
+            if not dom or _is_bl(dom, cname):
+                continue
+            if ats_type in known_ats:
+                dkey = f"ats:{ats_type}"
+                if dkey not in desired:
+                    desired[dkey] = (f"ATS ({ats_type})", ats_type, "ats_host", 0)
+            else:
+                dkey = f"direct:{dom}"
+                if dkey not in desired:
+                    desired[dkey] = (cname or dom, dom, "direct_company", 2)
+
+        cursor.execute("SELECT domain_key FROM crawl_domains")
+        existing_keys = {r[0] for r in cursor.fetchall()}
+
+        to_insert = [
+            (dkey, vals[0], vals[1], vals[2], vals[3])
+            for dkey, vals in desired.items()
+            if dkey not in existing_keys
+        ]
+        if to_insert:
+            cursor.executemany("""
+                INSERT OR IGNORE INTO crawl_domains (
+                    domain_key, display_name, domain, source_kind, priority_tier, status
+                )
+                VALUES (?, ?, ?, ?, ?, 'pending')
+            """, to_insert)
+        conn.commit()
+
+        cursor.execute("SELECT COUNT(*) FROM crawl_domains")
+        total = cursor.fetchone()[0]
+        return {"inserted": len(to_insert), "total": total}
+    except sqlite3.Error as e:
+        print(f"Error syncing crawl_domains: {e}")
+        return {"inserted": 0, "total": 0}
+    finally:
+        conn.close()
+
+
+def claim_next_domain(allowed_kinds=None, target_domain=None, now_utc=None):
+    """
+    Claim the next domain to crawl strictly one domain at a time.
+    Rules:
+      1. If `target_domain` is explicitly specified (domain_key or domain substring), claim it.
+      2. Otherwise, if any eligible domain has `status = 'in_progress'` (checkpointed mid-domain),
+         ALWAYS resume it first so domains complete 100% before advancing.
+      3. Otherwise, select the highest-priority due domain (`next_eligible_at IS NULL OR next_eligible_at <= now_utc`),
+         ordered by `priority_tier ASC`, oldest `last_completed_at` first, then `domain_key ASC`.
+    Marks claimed domain `status = 'in_progress'` and updates `last_started_at`.
+    Returns domain dict (with parsed `cursor`) or None if nothing is due.
+    """
+    import json
+
+    now_iso = now_utc or _utc_now_iso()
+    conn = create_connection()
+    if conn is None:
+        return None
+
+    try:
+        conn.row_factory = sqlite3.Row
+        cursor = conn.cursor()
+
+        kind_clause = ""
+        kind_params = []
+        if allowed_kinds:
+            placeholders = ",".join("?" for _ in allowed_kinds)
+            kind_clause = f" AND source_kind IN ({placeholders})"
+            kind_params = list(allowed_kinds)
+
+        row = None
+        if target_domain:
+            td = target_domain.strip().lower()
+            cursor.execute(f"""
+                SELECT * FROM crawl_domains
+                WHERE (LOWER(domain_key) = ? OR LOWER(domain) = ? OR LOWER(display_name) = ?)
+                {kind_clause}
+                ORDER BY priority_tier ASC, domain_key ASC
+                LIMIT 1
+            """, [td, _normalize_queue_domain(td), td] + kind_params)
+            row = cursor.fetchone()
+        else:
+            # 1. Always resume an in-progress checkpointed domain first
+            cursor.execute(f"""
+                SELECT * FROM crawl_domains
+                WHERE status = 'in_progress'
+                {kind_clause}
+                ORDER BY priority_tier ASC, last_started_at ASC, domain_key ASC
+                LIMIT 1
+            """, kind_params)
+            row = cursor.fetchone()
+
+            # 2. Otherwise pick the highest-priority due domain (oldest/never-crawled first)
+            if row is None:
+                cursor.execute(f"""
+                    SELECT * FROM crawl_domains
+                    WHERE status != 'in_progress'
+                      AND (next_eligible_at IS NULL OR next_eligible_at <= ?)
+                    {kind_clause}
+                    ORDER BY priority_tier ASC,
+                             CASE WHEN last_completed_at IS NULL THEN 0 ELSE 1 END ASC,
+                             COALESCE(last_completed_at, '') ASC,
+                             domain_key ASC
+                    LIMIT 1
+                """, [now_iso] + kind_params)
+                row = cursor.fetchone()
+
+        if row is None:
+            return None
+
+        d = dict(row)
+        cursor.execute("""
+            UPDATE crawl_domains
+            SET status = 'in_progress', last_started_at = ?
+            WHERE id = ?
+        """, (now_iso, d["id"]))
+        conn.commit()
+
+        d["status"] = "in_progress"
+        d["last_started_at"] = now_iso
+        try:
+            d["cursor"] = json.loads(d["cursor_json"]) if d.get("cursor_json") else {}
+        except Exception:
+            d["cursor"] = {}
+        return d
+    except sqlite3.Error as e:
+        print(f"Error claiming next domain: {e}")
+        return None
+    finally:
+        conn.close()
+
+
+def checkpoint_domain_cursor(domain_key, cursor_dict, duration_sec=0.0, discovered_count=0, passed_count=0, block_count=0, run_id="local"):
+    """
+    Persist mid-domain checkpoint state when a mega-domain hits a soft slice time budget,
+    leaving `status = 'in_progress'` so the next run resumes this exact domain until 100% done.
+    """
+    import json
+
+    now_iso = _utc_now_iso()
+    conn = create_connection()
+    if conn is None:
+        return False
+
+    try:
+        cursor = conn.cursor()
+        cursor.execute("SELECT source_kind, last_started_at FROM crawl_domains WHERE domain_key = ?", (domain_key,))
+        row = cursor.fetchone()
+        source_kind = row[0] if row else "unknown"
+        started_at = row[1] if (row and row[1]) else now_iso
+
+        cursor.execute("""
+            UPDATE crawl_domains
+            SET status = 'in_progress',
+                cursor_json = ?,
+                last_duration_sec = COALESCE(last_duration_sec, 0) + ?,
+                last_discovered_count = COALESCE(last_discovered_count, 0) + ?,
+                last_passed_count = COALESCE(last_passed_count, 0) + ?,
+                last_block_count = COALESCE(last_block_count, 0) + ?
+            WHERE domain_key = ?
+        """, (
+            json.dumps(cursor_dict or {}),
+            float(duration_sec),
+            int(discovered_count),
+            int(passed_count),
+            int(block_count),
+            domain_key,
+        ))
+        cursor.execute("""
+            INSERT INTO crawl_runs (
+                run_id, domain_key, source_kind, started_at, finished_at, duration_sec,
+                outcome, discovered_count, passed_count, block_count, error_summary
+            )
+            VALUES (?, ?, ?, ?, ?, ?, 'checkpointed', ?, ?, ?, NULL)
+        """, (
+            str(run_id), domain_key, source_kind, started_at, now_iso, float(duration_sec),
+            int(discovered_count), int(passed_count), int(block_count),
+        ))
+        conn.commit()
+        return True
+    except sqlite3.Error as e:
+        print(f"Error checkpointing domain {domain_key}: {e}")
+        return False
+    finally:
+        conn.close()
+
+
+def complete_domain(domain_key, duration_sec=0.0, discovered_count=0, passed_count=0, block_count=0, run_id="local", refresh_hours=None):
+    """
+    Mark a domain 100% completed, clear its cursor, reset consecutive_failures,
+    and schedule `next_eligible_at` based on its priority tier refresh interval.
+    """
+    now_iso = _utc_now_iso()
+    conn = create_connection()
+    if conn is None:
+        return False
+
+    try:
+        cursor = conn.cursor()
+        cursor.execute("SELECT source_kind, priority_tier, last_started_at FROM crawl_domains WHERE domain_key = ?", (domain_key,))
+        row = cursor.fetchone()
+        source_kind = row[0] if row else "unknown"
+        tier = row[1] if row else 1
+        started_at = row[2] if (row and row[2]) else now_iso
+
+        hours = refresh_hours if refresh_hours is not None else DEFAULT_TIER_REFRESH_HOURS.get(tier, 24)
+        next_iso = _utc_offset_iso(hours)
+
+        cursor.execute("""
+            UPDATE crawl_domains
+            SET status = 'completed',
+                cursor_json = NULL,
+                last_completed_at = ?,
+                next_eligible_at = ?,
+                last_duration_sec = ?,
+                last_discovered_count = ?,
+                last_passed_count = ?,
+                last_block_count = ?,
+                last_error = NULL,
+                consecutive_failures = 0,
+                total_completions = COALESCE(total_completions, 0) + 1
+            WHERE domain_key = ?
+        """, (
+            now_iso, next_iso, float(duration_sec),
+            int(discovered_count), int(passed_count), int(block_count),
+            domain_key,
+        ))
+        cursor.execute("""
+            INSERT INTO crawl_runs (
+                run_id, domain_key, source_kind, started_at, finished_at, duration_sec,
+                outcome, discovered_count, passed_count, block_count, error_summary
+            )
+            VALUES (?, ?, ?, ?, ?, ?, 'completed', ?, ?, ?, NULL)
+        """, (
+            str(run_id), domain_key, source_kind, started_at, now_iso, float(duration_sec),
+            int(discovered_count), int(passed_count), int(block_count),
+        ))
+        conn.commit()
+        return True
+    except sqlite3.Error as e:
+        print(f"Error completing domain {domain_key}: {e}")
+        return False
+    finally:
+        conn.close()
+
+
+def defer_domain_with_backoff(domain_key, reason, duration_sec=0.0, block_count=1, run_id="local", base_hours=6.0, max_hours=168.0):
+    """
+    Place a failing/blocked domain into exponential cooldown (`base_hours * 2^(failures-1)`,
+    capped at `max_hours`) and record the failure reason for immediate problem-domain visibility.
+    """
+    now_iso = _utc_now_iso()
+    conn = create_connection()
+    if conn is None:
+        return None
+
+    try:
+        cursor = conn.cursor()
+        cursor.execute(
+            "SELECT source_kind, consecutive_failures, last_started_at FROM crawl_domains WHERE domain_key = ?",
+            (domain_key,),
+        )
+        row = cursor.fetchone()
+        source_kind = row[0] if row else "unknown"
+        failures = (row[1] or 0) + 1 if row else 1
+        started_at = row[2] if (row and row[2]) else now_iso
+
+        backoff_hours = min(float(base_hours) * (2 ** (failures - 1)), float(max_hours))
+        next_iso = _utc_offset_iso(backoff_hours)
+
+        cursor.execute("""
+            UPDATE crawl_domains
+            SET status = 'cooldown',
+                cursor_json = NULL,
+                next_eligible_at = ?,
+                last_duration_sec = ?,
+                last_block_count = ?,
+                last_error = ?,
+                consecutive_failures = ?
+            WHERE domain_key = ?
+        """, (next_iso, float(duration_sec), int(block_count), str(reason)[:500], failures, domain_key))
+        cursor.execute("""
+            INSERT INTO crawl_runs (
+                run_id, domain_key, source_kind, started_at, finished_at, duration_sec,
+                outcome, discovered_count, passed_count, block_count, error_summary
+            )
+            VALUES (?, ?, ?, ?, ?, ?, 'blocked', 0, 0, ?, ?)
+        """, (
+            str(run_id), domain_key, source_kind, started_at, now_iso, float(duration_sec),
+            int(block_count), str(reason)[:500],
+        ))
+        conn.commit()
+        return {"domain_key": domain_key, "consecutive_failures": failures, "backoff_hours": backoff_hours, "next_eligible_at": next_iso}
+    except sqlite3.Error as e:
+        print(f"Error deferring domain {domain_key}: {e}")
+        return None
+    finally:
+        conn.close()
+
+
+def get_24h_coverage_summary(hours=24):
+    """
+    Summarize single-domain crawl activity over the past `hours` hours plus overall
+    queue progress and top problem domains (for the daily email digest & telemetry).
+    """
+    cutoff_iso = (datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(hours=float(hours))).isoformat()
+    summary = {
+        "window_hours": hours,
+        "runs_count": 0,
+        "domains_completed_window": 0,
+        "domains_checkpointed_window": 0,
+        "domains_blocked_window": 0,
+        "discovered_window": 0,
+        "passed_window": 0,
+        "blocks_window": 0,
+        "by_kind_completed_window": {},
+        "queue_totals": {},
+        "problem_domains": [],
+    }
+    conn = create_connection()
+    if conn is None:
+        return summary
+
+    try:
+        conn.row_factory = sqlite3.Row
+        cursor = conn.cursor()
+
+        cursor.execute("""
+            SELECT outcome, source_kind, COUNT(*) AS cnt,
+                   COUNT(DISTINCT domain_key) AS uniq_domains,
+                   COALESCE(SUM(discovered_count), 0) AS disc,
+                   COALESCE(SUM(passed_count), 0) AS passed,
+                   COALESCE(SUM(block_count), 0) AS blocks
+            FROM crawl_runs
+            WHERE finished_at >= ?
+            GROUP BY outcome, source_kind
+        """, (cutoff_iso,))
+        completed_by_kind = {}
+        for r in cursor.fetchall():
+            summary["runs_count"] += r["cnt"]
+            summary["discovered_window"] += r["disc"]
+            summary["passed_window"] += r["passed"]
+            summary["blocks_window"] += r["blocks"]
+            if r["outcome"] == "completed":
+                summary["domains_completed_window"] += r["uniq_domains"]
+                completed_by_kind[r["source_kind"]] = completed_by_kind.get(r["source_kind"], 0) + r["uniq_domains"]
+            elif r["outcome"] == "checkpointed":
+                summary["domains_checkpointed_window"] += r["uniq_domains"]
+            elif r["outcome"] in ("blocked", "error"):
+                summary["domains_blocked_window"] += r["uniq_domains"]
+        summary["by_kind_completed_window"] = completed_by_kind
+
+        cursor.execute("""
+            SELECT source_kind, status, COUNT(*) AS cnt
+            FROM crawl_domains
+            GROUP BY source_kind, status
+        """)
+        q_totals = {}
+        for r in cursor.fetchall():
+            sk = r["source_kind"]
+            q_totals.setdefault(sk, {"total": 0, "completed": 0, "pending": 0, "in_progress": 0, "cooldown": 0})
+            q_totals[sk]["total"] += r["cnt"]
+            q_totals[sk][r["status"]] = q_totals[sk].get(r["status"], 0) + r["cnt"]
+        summary["queue_totals"] = q_totals
+
+        cursor.execute("""
+            SELECT domain_key, display_name, source_kind, consecutive_failures, last_block_count, last_error, next_eligible_at
+            FROM crawl_domains
+            WHERE consecutive_failures > 0 OR status = 'cooldown'
+            ORDER BY consecutive_failures DESC, last_block_count DESC, domain_key ASC
+            LIMIT 10
+        """)
+        summary["problem_domains"] = [dict(r) for r in cursor.fetchall()]
+        return summary
+    except sqlite3.Error as e:
+        print(f"Error building 24h coverage summary: {e}")
+        return summary
+    finally:
+        conn.close()
+
+
 
 

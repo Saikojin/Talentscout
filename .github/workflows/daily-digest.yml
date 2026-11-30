@@ -1,0 +1,146 @@
+name: TalentScout Daily Email Digest
+
+# Sends ONE consolidated daily email + ZIP package per profile containing all
+# newly discovered qualifying roles accumulated across the hourly incremental
+# domain crawls over the past 24 hours, plus a 24h domain coverage & problem-domain
+# diagnostic report.
+#
+# Scheduled once daily at ~06:47 AM PST (07:47 AM PDT) -> 14:47 UTC.
+on:
+  schedule:
+    - cron: "47 14 * * *"
+  workflow_dispatch:
+    inputs:
+      coverage_hours:
+        description: "Lookback window in hours for domain coverage summary"
+        required: false
+        default: "24"
+        type: string
+      dry_run:
+        description: "Dry run (build package without sending email or recording deliveries)"
+        required: false
+        default: false
+        type: boolean
+      send_email:
+        description: "Send SMTP digest emails after packaging"
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: read
+
+# Shared writer lock with scheduled-scour.yml so daily digest waits for any active crawl slice
+concurrency:
+  group: talentscout-db-writer
+  cancel-in-progress: false
+
+jobs:
+  daily-digest:
+    name: Package & Send Daily Digest
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+
+    env:
+      PYTHONUNBUFFERED: "1"
+      SMTP_HOST: ${{ secrets.SMTP_HOST }}
+      SMTP_PORT: ${{ secrets.SMTP_PORT }}
+      SMTP_USER: ${{ secrets.SMTP_USER }}
+      SMTP_PASS: ${{ secrets.SMTP_PASS }}
+      SMTP_FROM: ${{ secrets.SMTP_FROM }}
+      SMTP_SECURITY: ${{ secrets.SMTP_SECURITY }}
+      RECIPIENT_EMAIL: ${{ secrets.RECIPIENT_EMAIL }}
+      DELIVERY_MIN_SCORE: ${{ secrets.DELIVERY_MIN_SCORE }}
+      DELIVERY_MAX_JOBS: ${{ secrets.DELIVERY_MAX_JOBS }}
+      TALENTSCOUT_PROFILES_JSON: ${{ secrets.TALENTSCOUT_PROFILES_JSON }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+
+      - name: Install Python dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Restore latest SQLite state from GitHub Actions Cache
+        id: restore-db
+        uses: actions/cache/restore@v4
+        with:
+          path: job_tracker.db
+          key: talentscout-db-digest-${{ github.run_id }}
+          restore-keys: |
+            talentscout-db-
+
+      - name: Bootstrap SQLite & sync secret profiles
+        run: |
+          python scripts/ci_bootstrap.py
+
+      - name: Run daily DreamworkHQ API ingest per profile
+        shell: bash
+        run: |
+          DRY_RUN="${{ inputs.dry_run }}"
+          DRY_RUN="${DRY_RUN:-false}"
+          PROFILE_IDS=$(python scripts/ci_bootstrap.py --list-profile-ids)
+          for PID in ${PROFILE_IDS}; do
+            if [ "${DRY_RUN}" = "true" ]; then
+              python scripts/ingest_dreamwork.py --profile-id "${PID}" --days 2 --limit 50 --no-md --dry-run || echo "[!] DreamworkHQ ingestor returned non-zero (continuing)"
+            else
+              python scripts/ingest_dreamwork.py --profile-id "${PID}" --days 2 --limit 50 --no-md || echo "[!] DreamworkHQ ingestor returned non-zero (continuing)"
+            fi
+          done
+
+      - name: Package accumulated 24h delta roles & send daily SMTP email
+        shell: bash
+        run: |
+          DRY_RUN="${{ inputs.dry_run }}"
+          DRY_RUN="${DRY_RUN:-false}"
+          SEND_EMAIL="${{ inputs.send_email }}"
+          SEND_EMAIL="${SEND_EMAIL:-true}"
+          COV_HOURS="${{ inputs.coverage_hours }}"
+          COV_HOURS="${COV_HOURS:-24}"
+
+          ARGS=(--run-id "daily-${GITHUB_RUN_ID}" --out-dir "logs/packages" --coverage-hours "${COV_HOURS}")
+          if [ "${DRY_RUN}" = "true" ]; then
+            ARGS+=(--dry-run)
+          elif [ "${SEND_EMAIL}" != "true" ]; then
+            ARGS+=(--skip-email)
+          fi
+
+          python scripts/package_and_email.py "${ARGS[@]}"
+
+      - name: Checkpoint SQLite WAL before cache save
+        if: always()
+        run: |
+          python -c "import os, sqlite3
+          if os.path.exists('job_tracker.db'):
+              conn = sqlite3.connect('job_tracker.db')
+              conn.execute('PRAGMA wal_checkpoint(TRUNCATE)')
+              conn.close()
+              print('[*] SQLite WAL checkpoint complete.')"
+
+      - name: Save updated SQLite delivery state to GitHub Actions Cache
+        if: ${{ always() && inputs.dry_run != true }}
+        uses: actions/cache/save@v4
+        with:
+          path: job_tracker.db
+          key: talentscout-db-${{ github.run_id }}
+
+      - name: Write daily digest run summary (privacy-safe)
+        if: always()
+        shell: bash
+        run: |
+          {
+            echo "## TalentScout Daily Email Digest Summary"
+            echo "- **Run ID:** \`daily-${GITHUB_RUN_ID}\`"
+            echo "- **Trigger:** \`${GITHUB_EVENT_NAME}\`"
+            echo "- **Cache Restored:** \`${{ steps.restore-db.outputs.cache-hit || 'false' }}\`"
+            echo "- **Coverage Window:** \`${{ inputs.coverage_hours || '24' }}h\`"
+            echo "- **Dry Run:** \`${{ inputs.dry_run || 'false' }}\`"
+          } >> "$GITHUB_STEP_SUMMARY"

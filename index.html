@@ -326,6 +326,43 @@
 
     .mermaid svg { max-width: 100%; height: auto; }
 
+    .mermaid svg .cluster rect {
+      fill: #161b22 !important;
+      stroke: #30363d !important;
+      rx: 8px;
+      ry: 8px;
+    }
+
+    .mermaid svg .cluster-label .nodeLabel,
+    .mermaid svg .cluster-label span,
+    .mermaid svg .cluster-label p,
+    .mermaid svg .cluster-label text {
+      color: #e6edf3 !important;
+      fill: #e6edf3 !important;
+      font-weight: 700 !important;
+    }
+
+    .mermaid svg .edgePath .path,
+    .mermaid svg .flowchart-link {
+      stroke: #58a6ff !important;
+    }
+
+    .mermaid svg .marker,
+    .mermaid svg marker path {
+      fill: #58a6ff !important;
+      stroke: #58a6ff !important;
+    }
+
+    .mermaid svg .edgeLabel,
+    .mermaid svg .edgeLabel rect,
+    .mermaid svg .edgeLabel span,
+    .mermaid svg .edgeLabel p,
+    .mermaid svg .labelBkg {
+      background-color: #0d1117 !important;
+      fill: #0d1117 !important;
+      color: #c9d1d9 !important;
+    }
+
     /* ─── README Content ────────────────────────────────────────────── */
     .readme-wrap {
       background: rgba(22, 27, 34, 0.45);
@@ -543,6 +580,55 @@
       line-height: 1.55;
     }
 
+    /* ─── Human-in-the-Loop Overview ─────────────────────────────────── */
+    .story-panel {
+      background: rgba(22, 27, 34, 0.6);
+      border: 1px solid rgba(48, 54, 61, 0.9);
+      border-radius: 12px;
+      padding: 1.6rem 1.85rem;
+      margin-bottom: 1.5rem;
+      color: #c9d1d9;
+      font-size: 0.95rem;
+      line-height: 1.7;
+    }
+
+    .story-panel p {
+      margin: 0 0 1rem;
+    }
+
+    .story-panel p:last-child {
+      margin-bottom: 0;
+    }
+
+    .story-panel strong {
+      color: #e6edf3;
+    }
+
+    .story-panel code {
+      background: rgba(110, 118, 129, 0.2);
+      padding: 0.12em 0.35em;
+      border-radius: 4px;
+      color: #e6edf3;
+      font-size: 0.84em;
+      font-family: ui-monospace, 'Cascadia Code', 'SF Mono', monospace;
+    }
+
+    .loop-card-human {
+      border-color: rgba(63, 185, 80, 0.45);
+      background: rgba(22, 34, 29, 0.6);
+    }
+
+    .loop-card-human .automation-card-eyebrow {
+      color: #3fb950;
+    }
+
+    .diagram-caption {
+      color: #8b949e;
+      font-size: 0.88rem;
+      line-height: 1.6;
+      margin: -0.75rem 0 1.25rem;
+    }
+
     /* ─── Responsive ────────────────────────────────────────────────── */
     @media (max-width: 640px) {
       .nav-brand { display: none; }
@@ -607,30 +693,30 @@
         </h1>
 
         <p class="project-subtitle">
-          An automated job scout and living resume engine.<br>
-          Multi-site scraping · Skill filtering · Resume-as-code · MCP AI integration.
+          A human-in-the-loop job discovery engine and resume-as-code toolkit.<br>
+          Automates slow, thorough job searching across thousands of domains so people can review matches and apply manually.
         </p>
 
         <div class="project-stats">
           <div class="stat-card">
-            <span class="stat-value">20</span>
-            <div class="stat-label">Features</div>
+            <span class="stat-value">7,377</span>
+            <div class="stat-label">Domains Tracked</div>
           </div>
           <div class="stat-card">
-            <span class="stat-value">3×/Day</span>
-            <div class="stat-label">Cloud Scour</div>
+            <span class="stat-value">13,947</span>
+            <div class="stat-label">Companies Indexed</div>
+          </div>
+          <div class="stat-card">
+            <span class="stat-value">13</span>
+            <div class="stat-label">ATS API Adapters</div>
+          </div>
+          <div class="stat-card">
+            <span class="stat-value">1×/Day</span>
+            <div class="stat-label">Daily Digest</div>
           </div>
           <div class="stat-card">
             <span class="stat-value">7</span>
             <div class="stat-label">MCP Tools</div>
-          </div>
-          <div class="stat-card">
-            <span class="stat-value">2</span>
-            <div class="stat-label">ATS Adapters</div>
-          </div>
-          <div class="stat-card">
-            <span class="stat-value">9</span>
-            <div class="stat-label">Subsystems</div>
           </div>
         </div>
 
@@ -667,147 +753,241 @@
     <!-- Content -->
     <main class="project-content" id="main-content" aria-label="Project details">
 
-      <!-- Feature Architecture -->
+      <!-- Why We Built TalentScout: Keeping Humans in the Loop -->
+      <section class="project-section" aria-labelledby="section-human-loop">
+        <h2 class="project-section-title" id="section-human-loop">Keeping humans in their own job search loop</h2>
+        <div class="story-panel">
+          <p>
+            Looking for your next role takes hours of repetitive tab-switching across job boards, company career pages, and ATS portals. Many job search tools try to solve that problem with mass auto-apply bots. Those bots flood hiring teams with generic resumes and take away the candidate's own judgment over where their name and work history get submitted.
+          </p>
+          <p>
+            We built TalentScout around a different boundary. <strong>The software automates discovery, filtering, and organization, while the person stays in charge of reading roles, tailoring materials, and submitting every application manually.</strong> TalentScout never auto-applies on your behalf.
+          </p>
+          <p>
+            To collect reliable results without tripping rate limits or timing out on slow sites, the cloud crawler works through one domain at a time at a steady single-tab pace. It checks 13 ATS APIs, 72 job board domains (pages 1 through 5), and 7,292 direct company career domains, tracks every completed and checkpointed domain in SQLite (<code>crawl_domains</code>), deduplicates rotated URLs, and rolls all newly matched roles into a single daily email digest. From there, you review the matches, open the employer's posting, optionally tailor a resume or cover letter locally from your single-source <code>resume.json</code>, and apply yourself.
+          </p>
+        </div>
+
+        <div class="automation-grid">
+          <article class="automation-card">
+            <div class="automation-card-eyebrow">Stage 1 · Automated</div>
+            <h3>Single-domain discovery</h3>
+            <p>
+              Hourly GitHub Actions slices claim one domain at a time from SQLite, crawl pages 1 through 5 with generous 60s load timeouts, and finish or checkpoint cleanly before advancing.
+            </p>
+          </article>
+
+          <article class="automation-card">
+            <div class="automation-card-eyebrow">Stage 2 · Automated</div>
+            <h3>Scoring and deduplication</h3>
+            <p>
+              Pre-JD checks filter out non-target regions and negative titles before opening a browser tab. Full descriptions are scored against your profile skills and deduplicated in <code>job_tracker.db</code>.
+            </p>
+          </article>
+
+          <article class="automation-card">
+            <div class="automation-card-eyebrow">Stage 3 · Automated</div>
+            <h3>One daily digest</h3>
+            <p>
+              Once each morning, a separate workflow bundles all undelivered roles found over the past 24 hours into one email and portable <code>.zip</code> archive, along with a domain coverage and blocked-site report.
+            </p>
+          </article>
+
+          <article class="automation-card loop-card-human">
+            <div class="automation-card-eyebrow">Stage 4 · Human in the loop</div>
+            <h3>Review, tailor, and apply manually</h3>
+            <p>
+              You import the daily package into your local dashboard, evaluate each role yourself, draft a focused resume or cover letter on-device if the fit is strong, and submit your own application directly to the company.
+            </p>
+          </article>
+        </div>
+      </section>
+
+      <!-- Project Architecture & Human-in-the-Loop Diagram -->
       <section class="project-section" aria-labelledby="section-features">
-        <h2 class="project-section-title" id="section-features">⚡ Feature Architecture</h2>
+        <h2 class="project-section-title" id="section-features">Project architecture</h2>
+        <p class="diagram-caption">
+          How your candidate profile, single-domain crawler, SQLite state, daily digest, local tailoring tools, and manual application workflow connect end to end.
+        </p>
         <div class="mermaid-wrap">
           <pre class="mermaid">
 flowchart TD
-    subgraph IDENTITY["Identity Layer — Single Source of Truth"]
-        RS["📄 Resume Ingest\nresume/data/resume.json\nJSON Resume standard"]
-        RP["🔍 Resume Parser UI\nscripts/resume_parser.py\nlocalhost:8000"]
-        RS --> RP
+    subgraph IDENTITY["1. Candidate identity and rules"]
+        RS["Resume source\nresume/data/resume.json\nJSON Resume standard"]
+        PROF["Profile and location rules\nscripts/profile.py\nskills, states, remote rules"]
+        SK["Skill filters\nbase_skillset.json\nignore_skills.txt"]
+        RS --> PROF
+        SK --> PROF
     end
-    subgraph SKILLS["Skill Management"]
-        SK["✅ Skill List\nbase_skillset.json\nsearchable skills"]
-        BL["🚫 Skill Blacklist\nignore_skills.txt\nnoise / irrelevant skills"]
-        FS["⚙️ Skill Filter\nscripts/filter_skills.py"]
-        RP --> SK
-        SK --> FS
-        BL --> FS
+
+    subgraph DISCOVERY["2. Single-domain thorough discovery"]
+        Q["Domain queue\nSQLite crawl_domains\n7,377 domains across 3 tiers"]
+        ATS["Tier 0: 13 ATS API adapters\nGreenhouse, Lever, Ashby,\nWorkday JSON, SmartRecruiters"]
+        JB["Tier 1: 72 job boards\nPages 1-5, 1 tab per domain\nURL dedup + stealth Playwright"]
+        DC["Tier 2: 7,292 company domains\n13,947 companies indexed\nin base_companies.json"]
+        ENG["Domain crawler engine\nscripts/domain_crawler.py\n60s nav / 45s JD timeout"]
+        Q --> ENG
+        ENG --> ATS
+        ENG --> JB
+        ENG --> DC
     end
-    subgraph SEARCH["Job Search Engine"]
-        SC["🕷️ Auto Scour\nscripts/auto_scour.py\nPlaywright multi-site scraper"]
-        SJ["🌐 Job Search Sites\njob_search_sites.json\nsite_selectors.json"]
-        SB["⛔ Site Blacklist\nblacklist.json\nbroken / incompatible sites"]
-        FS --> SC
-        SJ --> SC
-        SB --> SC
+
+    subgraph FILTER["3. Scoring and durable SQLite state"]
+        PRE["Pre-JD metadata filter\nscripts/auto_scour.py\nskips non-US / negative titles"]
+        SCORER["Weighted scorer\nscripts/scorer.py\nlocation + skill match"]
+        JT["SQLite database\njob_tracker.db\njobs, crawl_domains, crawl_runs,\nprofile_deliveries"]
+        ATS --> PRE
+        JB --> PRE
+        DC --> PRE
+        PROF --> PRE
+        PRE --> SCORER
+        PROF --> SCORER
+        SCORER --> JT
     end
-    subgraph DB["Job Database"]
-        JT["💾 SQLite Job Tracker\njob_tracker.db\ndeduplication / applied / rejected"]
-        JR["📋 Jobs to Review\njobs_to_review.md"]
-        DH["📊 Dashboard\ndashboard.html / dashboard_server.py"]
-        SC --> JT
-        JT --> JR
-        JT --> DH
-    end
-    subgraph RESUME["Resume-as-Code Engine"]
-        VAL["✅ Schema Validator\nresume/compiler/validate.js\nAJV + strict JSON Schema"]
-        BUILD["🔨 Compiler\nresume/compiler/build.js\nJSON to MD + HTML + PDF + DOCX"]
-        ATS["🏢 ATS Adapters\nresume/compiler/adapters\nGreenhouse and Workday"]
-        WATCH["👁️ Watch Mode\nresume/scripts/watch.js\nlive rebuild on save"]
+
+    subgraph RESUME["4. Resume-as-code and local tailoring"]
+        VAL["Schema validator\nAJV + JSON Schema"]
+        BUILD["Resume compiler\nMD, HTML, PDF, DOCX\n+ Greenhouse / Workday exports"]
+        LLM["Local LLM workbench\nGGUF on-device tailoring\nlocalhost:8000"]
+        MCPS["MCP server\n7 agent tools\nlocalhost:3001"]
+        GHP["GitHub Pages portfolio\nSaikojin.github.io/Talentscout"]
         RS --> VAL
         VAL --> BUILD
-        BUILD --> ATS
-        RS --> WATCH
-        WATCH --> BUILD
-    end
-    subgraph HOSTING["Resume Hosting"]
-        WEB["🌐 Portfolio Landing Page\nresume/web/index.html\nFocus Selector + DOCX download"]
-        GHPAGES["🚀 GitHub Pages Deploy\nSaikojin.github.io/Talentscout"]
-        BUILD --> WEB
-        WEB --> GHPAGES
-    end
-    subgraph MCP["AI Agent Layer"]
-        MCPS["🔌 MCP Server\nresume/mcp-server/src/index.ts\n7 agent tools / stdio + HTTP 3001"]
+        BUILD --> GHP
         BUILD --> MCPS
     end
-    subgraph AUDIT["Audit and Run Memory"]
-        STDB["🛸 SpacetimeDB\nresume/spacetime\nbuild runs / test results / schema errors"]
-        BUILD --> STDB
-        VAL --> STDB
+
+    subgraph HUMAN["5. Human review and manual application"]
+        EMAIL["Daily email digest + ZIP\nscripts/package_and_email.py\n24h delta + problem domains"]
+        IMP["Local importer\nscripts/import_package.py"]
+        DASH["Local review dashboard\ndashboard.html\nlocalhost:8088"]
+        PERSON["Human decision\nRead JD, judge fit,\nedit tailored resume/cover letter"]
+        APPLY["Manual application\nSubmit directly on employer portal\nMark Applied or Rejected"]
+        JT --> EMAIL
+        EMAIL -. "portable .zip" .-> IMP
+        IMP --> DASH
+        JT --> DASH
+        DASH --> PERSON
+        BUILD -. "base resume" .-> LLM
+        DASH -. "selected JD" .-> LLM
+        LLM -. "draft only" .-> PERSON
+        PERSON --> APPLY
+        APPLY -. "status updates" .-> JT
     end
-    subgraph CLOUD["Scheduled Cloud Automation & Delivery"]
-        GHA["⚙️ GitHub Actions Cron\n3x Daily PST · Actions Cache"]
-        PKG["📦 Delta Packager\nscripts/package_and_email.py\nZIP: JSON + CSV + MD"]
-        SMTP["📧 SMTP Email Digest\nMulti-Profile Secrets · Zero PII in Git"]
-        IMP["📥 Local Importer\nscripts/import_package.py"]
-        GHA --> SC
-        JT --> PKG
-        PKG --> SMTP
-        SMTP -.->|"email .zip"| IMP
-        IMP --> JT
+
+    classDef identity fill:#4f46e5,color:#fff,stroke:#3730a3
+    classDef discovery fill:#7c3aed,color:#fff,stroke:#6d28d9
+    classDef filter fill:#0891b2,color:#fff,stroke:#0e7490
+    classDef resume fill:#d97706,color:#fff,stroke:#b45309
+    classDef human fill:#15803d,color:#fff,stroke:#166534
+    classDef db fill:#059669,color:#fff,stroke:#047857
+
+    class RS,PROF,SK identity
+    class Q,ATS,JB,DC,ENG discovery
+    class PRE,SCORER filter
+    class JT db
+    class VAL,BUILD,LLM,MCPS,GHP resume
+    class EMAIL,IMP,DASH,PERSON,APPLY human
+          </pre>
+        </div>
+      </section>
+
+      <!-- Cloud & Local Workflows Diagram -->
+      <section class="project-section" aria-labelledby="section-workflows">
+        <h2 class="project-section-title" id="section-workflows">Automated crawl and daily human workflows</h2>
+        <p class="diagram-caption">
+          Crawling and emailing run as two decoupled GitHub Actions workflows sharing a single SQLite writer lock (<code>talentscout-db-writer</code>). Incremental slices finish one domain at a time without rushing or dropping slow sites, and one daily digest delivers the accumulated results for human review.
+        </p>
+        <div class="mermaid-wrap">
+          <pre class="mermaid">
+flowchart LR
+    subgraph W1["Workflow A: Hourly crawl (scheduled-scour.yml)"]
+        direction TB
+        C1["Hourly :17 UTC\nfull mode, 35m budget\nRestore DB + ci_bootstrap"]
+        C2["Claim 1 domain\nResume in-progress first,\nelse next due tier"]
+        C3["Crawl 1 tab at a time\nPages 1-5, 60s nav timeout\nCommit jobs per page"]
+        C4{"100% done or\n35m budget hit?"}
+        C5["Mark done / backoff\nor checkpoint cursor\nWAL checkpoint + save cache"]
+        C1 --> C2 --> C3 --> C4 --> C5
     end
-    FS -.->|"skills inform job query"| SC
-    classDef identity  fill:#4f46e5,color:#fff,stroke:#3730a3
-    classDef skill     fill:#0891b2,color:#fff,stroke:#0e7490
-    classDef search    fill:#7c3aed,color:#fff,stroke:#6d28d9
-    classDef db        fill:#059669,color:#fff,stroke:#047857
-    classDef resume    fill:#d97706,color:#fff,stroke:#b45309
-    classDef hosting   fill:#dc2626,color:#fff,stroke:#b91c1c
-    classDef mcp       fill:#9333ea,color:#fff,stroke:#7e22ce
-    classDef audit     fill:#475569,color:#fff,stroke:#334155
-    classDef cloud     fill:#0284c7,color:#fff,stroke:#0369a1
-    class RS,RP identity
-    class SK,BL,FS skill
-    class SC,SJ,SB search
-    class JT,JR,DH db
-    class VAL,BUILD,ATS,WATCH resume
-    class WEB,GHPAGES hosting
-    class MCPS mcp
-    class STDB audit
-    class GHA,PKG,SMTP,IMP cloud
+
+    subgraph W2["Workflow B: Daily digest (daily-digest.yml)"]
+        direction TB
+        D1["Daily 06:47 PST\nShared DB writer lock\nRestore latest DB"]
+        D2["ingest_dreamwork.py\nDaily API ingest"]
+        D3["package_and_email.py\n24h delta + coverage\n+ problem domains"]
+        D4["Send 1 HTML + ZIP email\nRecord profile_deliveries\nSave DB cache"]
+        D1 --> D2 --> D3 --> D4
+    end
+
+    subgraph W3["Workflow C: Human loop (local)"]
+        direction TB
+        H1["Read 1 daily email\nReview top roles and\nany blocked domains"]
+        H2["import_package.py\nLoad ZIP into local DB"]
+        H3["Review in dashboard\nOptional local LLM\nresume/cover draft"]
+        H4["Apply manually on\ncompany career page\nMark Applied / Rejected"]
+        H1 --> H2 --> H3 --> H4
+    end
+
+    W1 -. "Actions Cache\n(talentscout-db-*)" .-> W2
+    W2 -. "1 daily email\n+ .zip" .-> W3
+
+    classDef crawl fill:#1d4ed8,color:#fff,stroke:#3b82f6
+    classDef digest fill:#0e7490,color:#fff,stroke:#22d3ee
+    classDef human fill:#15803d,color:#fff,stroke:#4ade80
+
+    class C1,C2,C3,C4,C5 crawl
+    class D1,D2,D3,D4 digest
+    class H1,H2,H3,H4 human
           </pre>
         </div>
       </section>
 
       <!-- Scheduled Cloud Automation & Delivery Breakdown -->
       <section class="project-section" aria-labelledby="section-cloud-automation">
-        <h2 class="project-section-title" id="section-cloud-automation">☁️ Scheduled Cloud Crawler &amp; Email Packages</h2>
+        <h2 class="project-section-title" id="section-cloud-automation">Incremental cloud crawler and daily email packages</h2>
         <p class="automation-intro">
-          TalentScout runs autonomously on <strong>GitHub Actions</strong> three times a day without committing any private data to this public repository.
-          Each scheduled run restores deduplication state from runner cache, crawls fresh listings per profile, bundles only newly discovered roles into a portable <code>.zip</code> package, and delivers it over standard SMTP.
+          TalentScout runs on <strong>GitHub Actions</strong> without committing any private data to this public repository. Hourly slices work through one domain at a time so slow sites load cleanly and problem domains surface immediately, while a separate morning job delivers one consolidated daily email with a portable <code>.zip</code> archive.
         </p>
 
         <div class="automation-grid">
           <article class="automation-card">
-            <div class="automation-card-eyebrow">Schedule · Off-Peak UTC Cron</div>
-            <h3>⏰ 3× Daily PST Windows</h3>
+            <div class="automation-card-eyebrow">Incremental crawl · Hourly :17 UTC</div>
+            <h3>One domain at a time</h3>
             <p>
-              Triggered at <code>06:47</code>, <code>12:47</code>, and <code>20:47 PST</code> (<code>47 14/20/4 * * *</code> UTC) to avoid GitHub's congested <code>:00</code> queue spikes and land right around morning, midday, and evening role drops—plus on-demand <code>workflow_dispatch</code> runs with <code>fast</code>, <code>ats-only</code>, or <code>full</code> modes and a 20-minute soft budget.
+              <code>scheduled-scour.yml</code> runs hourly at <code>:17</code> with a 35-minute soft budget in <code>full</code> mode (ATS APIs, job boards pages 1 to 5, and all 13,947 companies). Each domain runs strictly 1 tab at a time and checkpoints its SQLite cursor if a large domain spans slices.
             </p>
           </article>
 
           <article class="automation-card">
-            <div class="automation-card-eyebrow">Public-Repo Hygiene</div>
-            <h3>🔐 Secrets-Only &amp; Cache State</h3>
+            <div class="automation-card-eyebrow">Daily digest · 06:47 PST</div>
+            <h3>One daily email, not per run</h3>
             <p>
-              All SMTP credentials and recipient profiles live exclusively in <strong>GitHub Actions Secrets</strong> (never in Git). Deduplication state (<code>job_tracker.db</code>) persists in private runner cache with <code>PRAGMA wal_checkpoint(TRUNCATE)</code>, and CI logs automatically mask email addresses.
+              <code>daily-digest.yml</code> runs once a day under a shared <code>talentscout-db-writer</code> lock. It bundles every undelivered qualifying role from the past 24 hours plus a domain coverage and problem-domain summary so broken selectors or WAF blocks stand out immediately.
             </p>
           </article>
 
           <article class="automation-card">
-            <div class="automation-card-eyebrow">Delta Packaging</div>
-            <h3>📦 Portable ZIP + Local Import</h3>
+            <div class="automation-card-eyebrow">Public-repo hygiene</div>
+            <h3>Secrets-only and cached SQLite state</h3>
             <p>
-              SQLite <code>profile_deliveries</code> ensures each email contains strictly new roles. Each digest attaches a <code>.zip</code> (<code>jobs_delta.json</code>, <code>jobs_summary.csv</code>, <code>jobs_digest.md</code>, telemetry) ready for 1-command local import via <code>scripts/import_package.py</code> and local LLM tailoring.
+              All SMTP credentials and recipient profiles live in <strong>GitHub Actions Secrets</strong>, never in Git. Deduplication and domain queue state (<code>job_tracker.db</code>) persist in private runner cache after <code>PRAGMA wal_checkpoint(TRUNCATE)</code>, and CI logs mask email addresses.
             </p>
           </article>
 
           <article class="automation-card">
-            <div class="automation-card-eyebrow">Scalable Transport</div>
-            <h3>👥 Multi-Profile via Stdlib SMTP</h3>
+            <div class="automation-card-eyebrow">Portable handoff</div>
+            <h3>ZIP archive and local import</h3>
             <p>
-              Works immediately for a single user via <code>RECIPIENT_EMAIL</code>, or scales to multiple profile users via <code>TALENTSCOUT_PROFILES_JSON</code>. Uses Python's stdlib <code>smtplib</code> (STARTTLS/SSL)—zero third-party email SDKs required.
+              SQLite <code>profile_deliveries</code> ensures each role is emailed once. Every daily email attaches a <code>.zip</code> (<code>jobs_delta.json</code>, <code>jobs_summary.csv</code>, <code>jobs_digest.md</code>, telemetry) ready for 1-command local import via <code>scripts/import_package.py</code> and manual review.
             </p>
           </article>
         </div>
 
         <div class="portability-panel">
-          <h3>🔀 Implementing on Non-GitHub Repository Managers</h3>
+          <h3>Running on other repository managers or self-hosted runners</h3>
           <p>
-            Every step—<code>ci_bootstrap.py</code>, <code>ingest_dreamwork.py</code>, <code>auto_scour.py</code>, and <code>package_and_email.py</code>—is platform-agnostic Python configured by environment variables. Swap GitHub Actions for any CI host or local scheduler by mapping these four pillars:
+            Every script (<code>ci_bootstrap.py</code>, <code>domain_crawler.py</code>, <code>auto_scour.py</code>, <code>ingest_dreamwork.py</code>, and <code>package_and_email.py</code>) is platform-agnostic Python configured by environment variables. Swap GitHub Actions for any CI host or local scheduler by mapping these four pieces:
           </p>
           <table class="portability-table">
             <thead>
@@ -822,17 +1002,17 @@ flowchart TD
             <tbody>
               <tr>
                 <td><strong>GitHub Actions</strong> (default)</td>
-                <td><code>on.schedule</code> (<code>47 14/20/4 * * *</code> on <code>main</code>)</td>
+                <td>Hourly crawl (<code>17 * * * *</code>) + daily digest (<code>47 14 * * *</code>)</td>
                 <td>Actions Repository Secrets</td>
-                <td><code>actions/cache</code> (7-day TTL refreshed 3×/day)</td>
-                <td>Uses off-peak <code>:47</code> minutes to avoid <code>:00</code> queue drops; auto-pauses after 60 days without commits.</td>
+                <td><code>actions/cache</code> (shared <code>talentscout-db-*</code> key)</td>
+                <td>Shared <code>talentscout-db-writer</code> concurrency group prevents cache races; auto-pauses after 60 days without commits.</td>
               </tr>
               <tr>
                 <td><strong>GitLab CI/CD</strong></td>
                 <td>Pipeline Schedules (native TZ support)</td>
                 <td>CI/CD Variables (Masked + Protected)</td>
                 <td><code>cache:</code> or Generic Package Registry</td>
-                <td>Use <code>mcr.microsoft.com/playwright/python</code> image and set <code>resource_group:</code> to prevent overlaps.</td>
+                <td>Use <code>mcr.microsoft.com/playwright/python</code> image and set <code>resource_group:</code> to serialize DB writers.</td>
               </tr>
               <tr>
                 <td><strong>Bitbucket Pipelines</strong></td>
@@ -850,7 +1030,7 @@ flowchart TD
               </tr>
               <tr>
                 <td><strong>Self-Hosted (cron / Task Scheduler)</strong></td>
-                <td>Local TZ crontab (<code>0 7,13,21 * * *</code>)</td>
+                <td>Hourly <code>--domain-queue</code> + daily digest cron</td>
                 <td>Restricted <code>.env</code> (<code>chmod 600</code>)</td>
                 <td>Native on-disk <code>job_tracker.db</code></td>
                 <td>Residential IP avoids most cloud datacenter bot blocks; use <code>flock</code> to serialize runs.</td>
@@ -858,7 +1038,7 @@ flowchart TD
             </tbody>
           </table>
           <div class="portability-callout">
-            <strong>Universal Checklist for Any Host:</strong> (1) Run <code>PRAGMA wal_checkpoint(TRUNCATE)</code> before caching/uploading <code>job_tracker.db</code> so WAL writes aren't lost; (2) enforce single-run concurrency; (3) never publish personalized digest ZIPs to public build artifacts; and (4) pair cloud datacenter runners with <code>--mode fast</code> or <code>--mode ats-only</code> plus <code>--time-budget 20</code>.
+            <strong>Checklist for any host:</strong> (1) Run <code>PRAGMA wal_checkpoint(TRUNCATE)</code> before caching or uploading <code>job_tracker.db</code> so WAL writes are preserved; (2) serialize crawl and digest jobs with a shared writer lock; (3) never publish personalized digest ZIPs to public build artifacts; and (4) use <code>--domain-queue --max-pages 5 --time-budget 35</code> so slow domains finish cleanly or checkpoint between slices.
           </div>
         </div>
       </section>
@@ -949,16 +1129,25 @@ flowchart TD
       if (window.mermaid) {
         mermaid.initialize({
           startOnLoad:   false,
-          theme:         'dark',
+          theme:         'base',
           securityLevel: 'loose',
           fontFamily:    'Inter, ui-sans-serif, system-ui, sans-serif',
           themeVariables: {
-            darkMode:           true,
-            background:         '#0d1117',
-            primaryColor:       '#1f6feb',
-            primaryTextColor:   '#e6edf3',
-            lineColor:          '#58a6ff',
-            edgeLabelBackground:'#161b22',
+            darkMode:            true,
+            background:          '#0d1117',
+            mainBkg:             '#161b22',
+            primaryColor:        '#1f6feb',
+            primaryTextColor:    '#e6edf3',
+            primaryBorderColor:  '#388bfd',
+            secondaryColor:      '#161b22',
+            tertiaryColor:       '#161b22',
+            clusterBkg:          '#161b22',
+            clusterBorder:       '#30363d',
+            titleColor:          '#e6edf3',
+            textColor:           '#e6edf3',
+            nodeTextColor:       '#e6edf3',
+            lineColor:           '#58a6ff',
+            edgeLabelBackground: '#0d1117',
           },
         });
         await mermaid.run({ querySelector: '.mermaid' });
