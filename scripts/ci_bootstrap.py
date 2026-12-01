@@ -9,6 +9,7 @@ Responsibilities:
   4. Optionally print delivery-enabled profile IDs (JSON) for multi-profile orchestration.
 """
 import argparse
+import contextlib
 import json
 import os
 import sys
@@ -107,9 +108,10 @@ def main(args=None):
     parser.add_argument("--list-profile-ids", action="store_true", help="Print space-separated profile IDs to crawl (delivery-enabled, or default profile if none).")
     cli_args = parser.parse_args(args)
 
-    summary = bootstrap_ci_database(seed_companies=not cli_args.skip_companies)
-
     if cli_args.list_profile_ids:
+        # Redirect diagnostic logs from migrations/seeding to stderr so stdout stays strictly machine-readable
+        with contextlib.redirect_stdout(sys.stderr):
+            summary = bootstrap_ci_database(seed_companies=not cli_args.skip_companies)
         ids = [str(p["id"]) for p in summary["delivery_profiles"]]
         if not ids:
             profiles = list_profiles()
@@ -118,6 +120,7 @@ def main(args=None):
         print(" ".join(ids))
         return
 
+    summary = bootstrap_ci_database(seed_companies=not cli_args.skip_companies)
     print("[*] TalentScout CI Bootstrap Complete:")
     print(json.dumps(summary, indent=2))
 
