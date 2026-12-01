@@ -128,6 +128,25 @@ class TestCISeedIntegrity(unittest.TestCase):
             bl = json.load(f)
         self.assertNotIn("boards.greenhouse.io", bl)
 
+    def test_ci_bootstrap_list_profile_ids_stdout_is_strictly_numeric(self):
+        import contextlib
+        import io
+        import scripts.ci_bootstrap as ci_mod
+        import scripts.profile as profile_mod
+
+        profile_mod.invalidate_cache()
+        stdout_buf = io.StringIO()
+        stderr_buf = io.StringIO()
+        with contextlib.redirect_stdout(stdout_buf), contextlib.redirect_stderr(stderr_buf):
+            ci_mod.main(["--list-profile-ids", "--skip-companies"])
+
+        out = stdout_buf.getvalue().strip()
+        self.assertTrue(out, "Expected at least one profile ID on stdout")
+        tokens = out.split()
+        self.assertTrue(all(t.isdigit() for t in tokens), f"Polluted stdout: {out!r}")
+        self.assertNotIn("\n", out)
+        profile_mod.invalidate_cache()
+
 
 if __name__ == "__main__":
     unittest.main()
