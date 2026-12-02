@@ -1,14 +1,14 @@
 name: TalentScout Daily Email Digest
 
-# Sends ONE consolidated daily email + ZIP package per profile containing all
-# newly discovered qualifying roles accumulated across the hourly incremental
-# domain crawls over the past 24 hours, plus a 24h domain coverage & problem-domain
-# diagnostic report.
+# Sends ONE consolidated daily morning digest email + ZIP package per profile
+# containing all newly discovered qualifying roles accumulated across the
+# every-3-hours incremental domain crawls over the past 24 hours, plus a 24h
+# domain coverage & problem-domain diagnostic report.
 #
-# Scheduled once daily at ~06:47 AM PST (07:47 AM PDT) -> 14:47 UTC.
+# Scheduled once daily at 05:00 AM PST (06:00 AM PDT) -> 13:00 UTC.
 on:
   schedule:
-    - cron: "47 14 * * *"
+    - cron: "0 13 * * *"
   workflow_dispatch:
     inputs:
       coverage_hours:

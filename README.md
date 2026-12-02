@@ -196,20 +196,19 @@ TalentScout includes a **zero-infrastructure scheduled pipeline** (`.github/work
 | **Multi-Profile Delivery** | **Single-user default + multi-profile JSON** | Works out-of-the-box for one user with a single `RECIPIENT_EMAIL` secret, and scales to N profile users via `TALENTSCOUT_PROFILES_JSON`—each receiving their own independently scored and deduplicated `.zip` package. |
 | **Email Transport** | **Python stdlib `smtplib` (SMTP)** | Zero third-party email SDK dependencies; supports STARTTLS (port `587`) and SSL/TLS (port `465`) with any standard mail provider (Gmail App Password, Fastmail, Outlook, custom SMTP). |
 
-### Schedule (3x Daily, PST-Aligned)
+### Schedule (Every 3 Hours Incremental Crawl + 5:00 AM PST Morning Digest)
 
-Configured in `.github/workflows/scheduled-scour.yml` using off-peak `:47` cron windows (`47 14 * * *`, `47 20 * * *`, `47 4 * * *`) rather than top-of-the-hour `:00` to avoid GitHub Actions' heaviest scheduler congestion and dropped triggers:
+Configured across `.github/workflows/scheduled-scour.yml` and `.github/workflows/daily-digest.yml`:
 
-| Run Window | Pacific Standard Time (PST, UTC-8) | Pacific Daylight Time (PDT, UTC-7) | UTC Cron |
-| --- | --- | --- | --- |
-| **Morning** | ~6:47–7:00 AM PST | ~7:47–8:00 AM PDT | `47 14 * * *` (`14:47 UTC`) |
-| **Midday** | ~12:47–1:00 PM PST | ~1:47–2:00 PM PDT | `47 20 * * *` (`20:47 UTC`) |
-| **Evening** | ~8:47–9:00 PM PST | ~9:47–10:00 PM PDT | `47 4 * * *` (`04:47 UTC`) |
+| Workflow | Purpose | Pacific Standard Time (PST, UTC-8) | Pacific Daylight Time (PDT, UTC-7) | UTC Cron |
+| --- | --- | --- | --- | --- |
+| **Incremental Crawl** (`scheduled-scour.yml`) | Single-domain thorough crawl (off-peak `:45` offset) | Every 3h at `:45` (`01:45`, `04:45`, `07:45`, `10:45`, `13:45`, `16:45`, `19:45`, `22:45` PST) | Every 3h at `:45` (`02:45`, `05:45`, `08:45`, `11:45`, `14:45`, `17:45`, `20:45`, `23:45` PDT) | `45 */3 * * *` |
+| **Morning Digest** (`daily-digest.yml`) | Consolidated 24h email + `.zip` rollup | 5:00 AM PST | 6:00 AM PDT | `0 13 * * *` (`13:00 UTC`) |
 
 > **GitHub Actions Operational Notes:**
 > - Scheduled (`cron`) workflows **only execute on the repository's default branch (`main`)**. Merge your feature branch into `main` to activate the schedule.
-> - Scheduling on an off-peak minute like `:47` avoids the global `:00` GitHub Actions queue spike (where `:00` jobs can be delayed 45–90+ minutes or dropped). GitHub also automatically disables schedules after **60 days with no repository commits** (re-enable with one click in the Actions tab).
-> - Use **Actions → TalentScout Scheduled Scour & Email Digest → Run workflow** (`workflow_dispatch`) to test immediately with `dry_run: true` or switch between `fast`, `ats-only`, and `full` modes.
+> - Offsetting the incremental crawl to the 45th minute (`:45`) avoids the global `:00` GitHub Actions queue spike (where `:00` jobs can be delayed or dropped). Both workflows share the `talentscout-db-writer` concurrency lock (`cancel-in-progress: false`), so if the `12:45 UTC` (`04:45 AM PST`) crawl slice is still finishing at `13:00 UTC` (`05:00 AM PST`), the morning digest waits cleanly and includes its results. GitHub also automatically disables schedules after **60 days with no repository commits** (re-enable with one click in the Actions tab).
+> - Use **Actions → TalentScout Incremental Single-Domain Scour** or **TalentScout Daily Email Digest → Run workflow** (`workflow_dispatch`) to test immediately with `dry_run: true`.
 
 ### Configuring GitHub Actions Secrets
 
