@@ -773,7 +773,7 @@
             <div class="automation-card-eyebrow">Stage 1 · Automated</div>
             <h3>Single-domain discovery</h3>
             <p>
-              Hourly GitHub Actions slices claim one domain at a time from SQLite, crawl pages 1 through 5 with generous 60s load timeouts, and finish or checkpoint cleanly before advancing.
+              Every-3-hours GitHub Actions slices claim one domain at a time from SQLite, crawl pages 1 through 5 with generous 60s load timeouts, and finish or checkpoint cleanly before advancing.
             </p>
           </article>
 
@@ -901,9 +901,9 @@ flowchart TD
         <div class="mermaid-wrap">
           <pre class="mermaid">
 flowchart LR
-    subgraph W1["Workflow A: Hourly crawl (scheduled-scour.yml)"]
+    subgraph W1["Workflow A: Every-3h crawl (scheduled-scour.yml)"]
         direction TB
-        C1["Hourly :17 UTC\nfull mode, 35m budget\nRestore DB + ci_bootstrap"]
+        C1["Every 3h at :45 UTC\nfull mode, 35m budget\nRestore DB + ci_bootstrap"]
         C2["Claim 1 domain\nResume in-progress first,\nelse next due tier"]
         C3["Crawl 1 tab at a time\nPages 1-5, 60s nav timeout\nCommit jobs per page"]
         C4{"100% done or\n35m budget hit?"}
@@ -911,9 +911,9 @@ flowchart LR
         C1 --> C2 --> C3 --> C4 --> C5
     end
 
-    subgraph W2["Workflow B: Daily digest (daily-digest.yml)"]
+    subgraph W2["Workflow B: Morning digest (daily-digest.yml)"]
         direction TB
-        D1["Daily 06:47 PST\nShared DB writer lock\nRestore latest DB"]
+        D1["Daily 05:00 PST\nShared DB writer lock\nRestore latest DB"]
         D2["ingest_dreamwork.py\nDaily API ingest"]
         D3["package_and_email.py\n24h delta + coverage\n+ problem domains"]
         D4["Send 1 HTML + ZIP email\nRecord profile_deliveries\nSave DB cache"]
@@ -947,20 +947,20 @@ flowchart LR
       <section class="project-section" aria-labelledby="section-cloud-automation">
         <h2 class="project-section-title" id="section-cloud-automation">Incremental cloud crawler and daily email packages</h2>
         <p class="automation-intro">
-          TalentScout runs on <strong>GitHub Actions</strong> without committing any private data to this public repository. Hourly slices work through one domain at a time so slow sites load cleanly and problem domains surface immediately, while a separate morning job delivers one consolidated daily email with a portable <code>.zip</code> archive.
+          TalentScout runs on <strong>GitHub Actions</strong> without committing any private data to this public repository. Every-3-hours slices work through one domain at a time so slow sites load cleanly and problem domains surface immediately, while a separate morning job delivers one consolidated daily digest email with a portable <code>.zip</code> archive.
         </p>
 
         <div class="automation-grid">
           <article class="automation-card">
-            <div class="automation-card-eyebrow">Incremental crawl · Hourly :17 UTC</div>
+            <div class="automation-card-eyebrow">Incremental crawl · Every 3h at :45 UTC</div>
             <h3>One domain at a time</h3>
             <p>
-              <code>scheduled-scour.yml</code> runs hourly at <code>:17</code> with a 35-minute soft budget in <code>full</code> mode (ATS APIs, job boards pages 1 to 5, and all 13,947 companies). Each domain runs strictly 1 tab at a time and checkpoints its SQLite cursor if a large domain spans slices.
+              <code>scheduled-scour.yml</code> runs every 3 hours on the 45th minute (<code>45 */3 * * *</code>) with a 35-minute soft budget in <code>full</code> mode (ATS APIs, job boards pages 1 to 5, and all 13,947 companies). Each domain runs strictly 1 tab at a time and checkpoints its SQLite cursor if a large domain spans slices.
             </p>
           </article>
 
           <article class="automation-card">
-            <div class="automation-card-eyebrow">Daily digest · 06:47 PST</div>
+            <div class="automation-card-eyebrow">Morning digest · 05:00 PST</div>
             <h3>One daily email, not per run</h3>
             <p>
               <code>daily-digest.yml</code> runs once a day under a shared <code>talentscout-db-writer</code> lock. It bundles every undelivered qualifying role from the past 24 hours plus a domain coverage and problem-domain summary so broken selectors or WAF blocks stand out immediately.
@@ -1002,7 +1002,7 @@ flowchart LR
             <tbody>
               <tr>
                 <td><strong>GitHub Actions</strong> (default)</td>
-                <td>Hourly crawl (<code>17 * * * *</code>) + daily digest (<code>47 14 * * *</code>)</td>
+                <td>Every-3h crawl (<code>45 */3 * * *</code>) + morning digest (<code>0 13 * * *</code>)</td>
                 <td>Actions Repository Secrets</td>
                 <td><code>actions/cache</code> (shared <code>talentscout-db-*</code> key)</td>
                 <td>Shared <code>talentscout-db-writer</code> concurrency group prevents cache races; auto-pauses after 60 days without commits.</td>
@@ -1030,7 +1030,7 @@ flowchart LR
               </tr>
               <tr>
                 <td><strong>Self-Hosted (cron / Task Scheduler)</strong></td>
-                <td>Hourly <code>--domain-queue</code> + daily digest cron</td>
+                <td>Every-3h <code>--domain-queue</code> + morning digest cron</td>
                 <td>Restricted <code>.env</code> (<code>chmod 600</code>)</td>
                 <td>Native on-disk <code>job_tracker.db</code></td>
                 <td>Residential IP avoids most cloud datacenter bot blocks; use <code>flock</code> to serialize runs.</td>
