@@ -18,7 +18,13 @@ BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if BASE_DIR not in sys.path:
     sys.path.append(BASE_DIR)
 
-from scripts.database import create_connection, deduplicate_search_configs, init_db
+from scripts.database import (
+    create_connection,
+    deduplicate_search_configs,
+    get_crawl_queue_status,
+    init_db,
+    merge_jobs_from_db,
+)
 from scripts.profile import (
     get_delivery_enabled_profiles,
     list_profiles,
@@ -106,7 +112,20 @@ def main(args=None):
     parser = argparse.ArgumentParser(description="Bootstrap TalentScout DB and secret profiles for scheduled CI runs.")
     parser.add_argument("--skip-companies", action="store_true", help="Skip seeding base_companies.json when companies table is empty.")
     parser.add_argument("--list-profile-ids", action="store_true", help="Print space-separated profile IDs to crawl (delivery-enabled, or default profile if none).")
+    parser.add_argument("--merge-jobs-from", type=str, default=None, help="Merge newly discovered jobs from another SQLite DB into job_tracker.db without clobbering crawl_domains/profile_deliveries.")
+    parser.add_argument("--queue-status", action="store_true", help="Print JSON summary of crawl_domains queue progress and exit.")
     cli_args = parser.parse_args(args)
+
+    if cli_args.queue_status:
+        init_db()
+        print(json.dumps(get_crawl_queue_status(), indent=2))
+        return
+
+    if cli_args.merge_jobs_from:
+        init_db()
+        merge_stats = merge_jobs_from_db(cli_args.merge_jobs_from)
+        print(json.dumps(merge_stats, indent=2))
+        return
 
     if cli_args.list_profile_ids:
         # Redirect diagnostic logs from migrations/seeding to stderr so stdout stays strictly machine-readable

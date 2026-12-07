@@ -118,6 +118,38 @@ class TestDomainCrawler(unittest.TestCase):
         self.assertIsNone(rep2["cursor"])
         self.assertEqual(pages_seen, [1, 2, 3])  # Stopped cleanly on empty page 3!
 
+    def test_incremental_cursor_persists_per_page_even_without_final_checkpoint(self):
+        db_mod.sync_crawl_domains()
+        dom = db_mod.claim_next_domain(allowed_kinds=["job_board"], target_domain="board:builtin.com")
+
+        async def fake_scrape_site(context, site_name, site_info, config, term, loc, sem, telemetry=None, target_page=1, **kwargs):
+            if target_page == 1:
+                return [{
+                    "title": "Senior QA Engineer P1",
+                    "company": "Acme",
+                    "url": "https://builtin.com/job/qa-1",
+                    "location": "Seattle, WA",
+                    "description": "Senior QA Engineer building Python Playwright Karate Kubernetes CI automation tests in Seattle WA.",
+                    "priority": 1,
+                }]
+            # Simulate an inner-loop deadline expiring while on page 2
+            raise RuntimeError("Simulated mid-page crash")
+
+        configs = db_mod.get_all_search_configs()
+        tel = ScourTelemetry()
+        throttle = DomainThrottle(custom_policies={"DEFAULT": {"max_concurrency": 1, "min_delay": 0.0, "max_delay": 0.0, "cooldown": 60}})
+
+        with patch("scripts.auto_scour.scrape_site", new=fake_scrape_site):
+            with self.assertRaises(RuntimeError):
+                asyncio.run(_crawl_job_board_domain(
+                    dom, None, configs, set(), tel, throttle, set(),
+                    max_pages=5, deadline=None, dry_run=False,
+                ))
+
+        # Even though page 2 crashed before checkpoint_domain_cursor ran, page 1's progress was persisted!
+        resumed = db_mod.claim_next_domain(allowed_kinds=["job_board"], target_domain="board:builtin.com")
+        self.assertEqual(resumed["cursor"], {"step_index": 0, "next_page": 2})
+
     def test_blocked_domain_triggers_backoff_and_dry_run_is_side_effect_free(self):
         async def fake_scrape_blocked(context, site_name, site_info, config, term, loc, sem, telemetry=None, target_page=1, **kwargs):
             if telemetry:

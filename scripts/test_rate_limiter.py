@@ -94,5 +94,75 @@ class TestRateLimiter(unittest.TestCase):
 
         asyncio.run(run_test())
 
+    def test_adaptive_backoff_escalation_and_reset(self):
+        fast_policies = {
+            "retryhost.com": {
+                "max_concurrency": 1,
+                "min_delay": 0.1,
+                "max_delay": 0.1,
+                "cooldown": 20,
+                "failure_threshold": 3,
+                "max_backoff_multiplier": 8.0,
+                "max_delay_cap": 2.0,
+            }
+        }
+        throttle = DomainThrottle(custom_policies=fast_policies)
+        url = "https://retryhost.com/jobs"
+
+        # Failure 1 -> multiplier 2x, no trip yet
+        tripped1, delay1 = throttle.record_failure(url, "Timeout")
+        self.assertFalse(tripped1)
+        self.assertAlmostEqual(delay1, 0.2, places=2)
+        self.assertEqual(throttle.get_metrics()["consecutive_failures"]["retryhost.com"], 1)
+        self.assertEqual(throttle.get_metrics()["backoff_multipliers"]["retryhost.com"], 2.0)
+
+        # Failure 2 -> multiplier 4x, still below threshold 3
+        tripped2, delay2 = throttle.record_failure(url, "Timeout")
+        self.assertFalse(tripped2)
+        self.assertAlmostEqual(delay2, 0.4, places=2)
+
+        # Success resets failures and multiplier
+        throttle.record_success(url)
+        self.assertNotIn("retryhost.com", throttle.get_metrics()["consecutive_failures"])
+        self.assertNotIn("retryhost.com", throttle.get_metrics()["backoff_multipliers"])
+
+        # 3 consecutive failures trip circuit breaker; second trip escalates cooldown (20s -> 40s)
+        throttle.record_failure(url, "Timeout")
+        throttle.record_failure(url, "Timeout")
+        tripped3, cd1 = throttle.record_failure(url, "Timeout")
+        self.assertTrue(tripped3)
+        self.assertEqual(cd1, 20.0)
+        in_cb, _, _ = throttle.is_in_cooldown(url)
+        self.assertTrue(in_cb)
+
+        # Clear first cooldown and trip again -> escalated to 40s
+        throttle._circuit_breakers.clear()
+        throttle.record_failure(url, "Timeout")
+        throttle.record_failure(url, "Timeout")
+        tripped4, cd2 = throttle.record_failure(url, "Timeout")
+        self.assertTrue(tripped4)
+        self.assertEqual(cd2, 40.0)
+
+    def test_acquire_rechecks_cooldown_after_semaphore_wait(self):
+        async def run_test():
+            throttle = DomainThrottle({
+                "slow.com": {"max_concurrency": 1, "min_delay": 0.0, "max_delay": 0.0, "cooldown": 60}
+            })
+            url = "https://slow.com/jobs"
+            self.assertTrue(await throttle.acquire(url))
+
+            async def trip_and_release():
+                await asyncio.sleep(0.05)
+                throttle.trip_circuit_breaker(url, "HTTP 429", cooldown_seconds=60)
+                throttle.release(url)
+
+            releaser = asyncio.create_task(trip_and_release())
+            acquired2 = await throttle.acquire(url)
+            await releaser
+            self.assertFalse(acquired2)
+            self.assertEqual(throttle.get_metrics()["skipped_counts"]["slow.com"], 1)
+
+        asyncio.run(run_test())
+
 if __name__ == "__main__":
     unittest.main()

@@ -32,10 +32,58 @@ DEFAULT_POLICIES: Dict[str, Dict[str, Any]] = {
         "cooldown": 300,
     },
     "DEFAULT": {
-        "max_concurrency": 3,
-        "min_delay": 0.5,
-        "max_delay": 1.0,
+        "max_concurrency": 2,
+        "min_delay": 0.75,
+        "max_delay": 1.5,
         "cooldown": 60,
+        "failure_threshold": 3,
+        "max_backoff_multiplier": 8.0,
+        "max_delay_cap": 20.0,
+    },
+    "boards-api.greenhouse.io": {
+        "max_concurrency": 2,
+        "min_delay": 0.4,
+        "max_delay": 0.9,
+        "cooldown": 180,
+        "failure_threshold": 3,
+        "max_backoff_multiplier": 8.0,
+        "max_delay_cap": 15.0,
+    },
+    "boards.greenhouse.io": {
+        "max_concurrency": 2,
+        "min_delay": 0.4,
+        "max_delay": 0.9,
+        "cooldown": 180,
+        "failure_threshold": 3,
+        "max_backoff_multiplier": 8.0,
+        "max_delay_cap": 15.0,
+    },
+    "api.lever.co": {
+        "max_concurrency": 2,
+        "min_delay": 0.4,
+        "max_delay": 0.9,
+        "cooldown": 180,
+        "failure_threshold": 3,
+        "max_backoff_multiplier": 8.0,
+        "max_delay_cap": 15.0,
+    },
+    "api.ashbyhq.com": {
+        "max_concurrency": 2,
+        "min_delay": 0.4,
+        "max_delay": 0.9,
+        "cooldown": 180,
+        "failure_threshold": 3,
+        "max_backoff_multiplier": 8.0,
+        "max_delay_cap": 15.0,
+    },
+    "api.smartrecruiters.com": {
+        "max_concurrency": 2,
+        "min_delay": 0.4,
+        "max_delay": 0.9,
+        "cooldown": 180,
+        "failure_threshold": 3,
+        "max_backoff_multiplier": 8.0,
+        "max_delay_cap": 15.0,
     },
 }
 
@@ -102,10 +150,13 @@ class DomainThrottle:
             self.policies.update(custom_policies)
 
         self._semaphores: Dict[str, asyncio.Semaphore] = {}
+        self._domain_locks: Dict[str, asyncio.Lock] = {}
         self._last_request_time: Dict[str, float] = {}
         self._circuit_breakers: Dict[str, Dict[str, Any]] = {}
         self._skipped_counts: Dict[str, int] = {}
-        self._lock = asyncio.Lock()
+        self._consecutive_failures: Dict[str, int] = {}
+        self._backoff_multiplier: Dict[str, float] = {}
+        self._trip_counts: Dict[str, int] = {}
 
     def get_policy(self, domain: str) -> Dict[str, Any]:
         """Fetch policy for domain, falling back to DEFAULT."""
@@ -115,9 +166,69 @@ class DomainThrottle:
         """Get or create the asyncio Semaphore for a given domain."""
         if domain not in self._semaphores:
             policy = self.get_policy(domain)
-            max_c = policy.get("max_concurrency", 3)
+            max_c = policy.get("max_concurrency", 2)
             self._semaphores[domain] = asyncio.Semaphore(max_c)
         return self._semaphores[domain]
+
+    def _get_domain_lock(self, domain: str) -> asyncio.Lock:
+        """Lazily create a per-domain asyncio Lock on the active event loop."""
+        if domain not in self._domain_locks:
+            self._domain_locks[domain] = asyncio.Lock()
+        return self._domain_locks[domain]
+
+    def get_backoff_delay(self, target: str) -> float:
+        """Return jittered inter-request delay scaled by the domain's adaptive backoff multiplier."""
+        domain = normalize_domain(target)
+        policy = self.get_policy(domain)
+        default_pol = self.policies["DEFAULT"]
+        min_d = policy.get("min_delay", default_pol["min_delay"])
+        max_d = policy.get("max_delay", default_pol["max_delay"])
+        max_cap = policy.get("max_delay_cap", default_pol.get("max_delay_cap", 20.0))
+        multiplier = self._backoff_multiplier.get(domain, 1.0)
+        return min(random.uniform(min_d, max_d) * multiplier, max_cap)
+
+    def record_success(self, target: str) -> None:
+        """Reset consecutive failures and adaptive backoff multiplier after a healthy request."""
+        domain = normalize_domain(target)
+        self._consecutive_failures[domain] = 0
+        self._backoff_multiplier[domain] = 1.0
+
+    def record_failure(
+        self,
+        target: str,
+        reason: str = "Transient failure",
+        status_code: Optional[int] = None,
+        trip_immediately: bool = False,
+        cooldown_seconds: Optional[int] = None,
+    ) -> Tuple[bool, float]:
+        """
+        Record a domain failure, escalate adaptive backoff, and trip the circuit breaker
+        when `trip_immediately`, HTTP 429, or `failure_threshold` consecutive failures occur.
+        Returns (tripped, wait_or_cooldown_seconds).
+        """
+        domain = normalize_domain(target)
+        policy = self.get_policy(domain)
+        default_pol = self.policies["DEFAULT"]
+        failure_threshold = int(policy.get("failure_threshold", default_pol.get("failure_threshold", 3)))
+        max_mult = float(policy.get("max_backoff_multiplier", default_pol.get("max_backoff_multiplier", 8.0)))
+
+        failures = self._consecutive_failures.get(domain, 0) + 1
+        self._consecutive_failures[domain] = failures
+        self._backoff_multiplier[domain] = min(2.0 ** failures, max_mult)
+
+        if trip_immediately or status_code == 429 or failures >= failure_threshold:
+            trips = self._trip_counts.get(domain, 0) + 1
+            self._trip_counts[domain] = trips
+            base_cd = int(policy.get("cooldown", default_pol.get("cooldown", 60)))
+            if cooldown_seconds is not None:
+                duration = int(cooldown_seconds)
+            else:
+                duration = min(base_cd * min(2 ** max(0, trips - 1), 4), 900)
+            self.trip_circuit_breaker(domain, reason=reason, cooldown_seconds=duration)
+            self._consecutive_failures[domain] = 0
+            return True, float(duration)
+
+        return False, self.get_backoff_delay(domain)
 
     def is_in_cooldown(self, target: str) -> Tuple[bool, float, str]:
         """
@@ -160,7 +271,7 @@ class DomainThrottle:
         """
         Acquire permission to make a request to the target domain.
         Returns True if acquired, or False if bypassed due to active circuit breaker.
-        Enforces per-domain concurrency and inter-request jitter delay.
+        Enforces per-domain concurrency and adaptive jittered spacing.
         """
         domain = normalize_domain(target)
         in_cb, remaining, reason = self.is_in_cooldown(domain)
@@ -171,21 +282,25 @@ class DomainThrottle:
         sem = self._get_semaphore(domain)
         await sem.acquire()
 
-        # Enforce inter-request jitter delay
-        policy = self.get_policy(domain)
-        min_d = policy.get("min_delay", 0.5)
-        max_d = policy.get("max_delay", 1.0)
-        target_delay = random.uniform(min_d, max_d)
+        # Re-check cooldown in case another waiter tripped the circuit breaker
+        in_cb, _, _ = self.is_in_cooldown(domain)
+        if in_cb:
+            sem.release()
+            self._skipped_counts[domain] = self._skipped_counts.get(domain, 0) + 1
+            return False
 
-        now = time.time()
-        last_req = self._last_request_time.get(domain, 0.0)
-        elapsed = now - last_req
+        # Serialize spacing across concurrent tasks for the same domain
+        async with self._get_domain_lock(domain):
+            target_delay = self.get_backoff_delay(domain)
+            now = time.time()
+            last_req = self._last_request_time.get(domain, 0.0)
+            elapsed = now - last_req
 
-        if elapsed < target_delay:
-            wait_time = target_delay - elapsed
-            await asyncio.sleep(wait_time)
+            if elapsed < target_delay:
+                await asyncio.sleep(target_delay - elapsed)
 
-        self._last_request_time[domain] = time.time()
+            self._last_request_time[domain] = time.time()
+
         return True
 
     def release(self, target: str):
@@ -224,4 +339,14 @@ class DomainThrottle:
         return {
             "active_cooldowns": active_cooldowns,
             "skipped_counts": dict(self._skipped_counts),
+            "backoff_multipliers": {
+                dom: round(mult, 2)
+                for dom, mult in self._backoff_multiplier.items()
+                if mult > 1.0
+            },
+            "consecutive_failures": {
+                dom: cnt
+                for dom, cnt in self._consecutive_failures.items()
+                if cnt > 0
+            },
         }

@@ -3,6 +3,7 @@ import asyncio
 import datetime
 import json
 import os
+import random
 import re
 import socket
 import sys
@@ -109,6 +110,24 @@ def parse_args(args=None):
         default=45.0,
         help="Active JD fetch timeout in seconds after acquiring throttle lock (default: 45s).",
     )
+    parser.add_argument(
+        "--concurrency",
+        type=int,
+        default=5,
+        help="Browser tab/worker concurrency for full-run mode (default: 5).",
+    )
+    parser.add_argument(
+        "--ats-concurrency",
+        type=int,
+        default=8,
+        help="Global concurrency cap for Phase 0 ATS API requests (default: 8).",
+    )
+    parser.add_argument(
+        "--max-retries",
+        type=int,
+        default=1,
+        help="Transient retry attempts with exponential backoff for site/company/JD fetches (default: 1).",
+    )
     return parser.parse_args(args)
 
 def load_json(filepath):
@@ -178,6 +197,33 @@ FATAL_NAV_ERRORS = (
     "ERR_HTTP2_PROTOCOL_ERROR",
     "ERR_SSL_PROTOCOL_ERROR",
 )
+
+_RETRYABLE_NAV_KEYWORDS = (
+    "timeout",
+    "timed out",
+    "err_timed_out",
+    "err_connection_reset",
+    "err_connection_closed",
+    "err_network_changed",
+    "err_connection_aborted",
+)
+
+
+def _is_retryable_nav_error(error_str: str) -> bool:
+    """Return True for transient network/timeout errors that warrant a backoff retry."""
+    if not error_str:
+        return False
+    if any(code in error_str for code in FATAL_NAV_ERRORS):
+        return False
+    if "ERR_NAME_NOT_RESOLVED" in error_str:
+        return False
+    lowered = error_str.lower()
+    return any(kw in lowered for kw in _RETRYABLE_NAV_KEYWORDS)
+
+
+def _retry_backoff_delay(attempt: int) -> float:
+    """Compute jittered exponential backoff delay in seconds before a transient retry."""
+    return min(1.5 * (2 ** attempt) + random.uniform(0.25, 0.75), 10.0)
 
 # SPA hosts that require networkidle instead of domcontentloaded
 SPA_HOSTS = ("notion.site", "notion.so", "layoffsandhires.com")
@@ -419,7 +465,7 @@ async def extract_links_smart_fallback(page, url, name, comp_country=None, prior
     return list(unique_jobs.values())
 
 
-async def scrape_company(context, company, semaphore, blacklist_set=None, telemetry=None, throttle=None, nav_timeout_ms=None, op_timeout_sec=90.0):
+async def scrape_company(context, company, semaphore, blacklist_set=None, telemetry=None, throttle=None, nav_timeout_ms=None, op_timeout_sec=90.0, max_retries: int = 1):
     name = company["name"]
     url = company["careers_url"]
 
@@ -442,227 +488,271 @@ async def scrape_company(context, company, semaphore, blacklist_set=None, teleme
         if telemetry:
             telemetry.record_block(name, url, "DNS / Unreachable", "DNS check failed")
         return []
-    
-    async with semaphore:
+
+    attempts = max(1, int(max_retries) + 1)
+    for attempt in range(attempts):
         if throttle:
-            acquired = await throttle.acquire(url)
-            if not acquired:
+            in_cd, rem, reason = throttle.is_in_cooldown(url)
+            if in_cd:
                 if telemetry:
-                    telemetry.record_block(name, url, "Cooldown Bypassed", "Domain in active cooldown")
+                    telemetry.record_block(name, url, "Cooldown Bypassed", f"{reason} ({rem:.0f}s left)")
                 return []
 
-        page = None
-        try:
-            async def _do_scrape_company():
-                nonlocal page
-                page = await context.new_page()
-                print(f"\n[*] Scraping Company: {name}...")
-                print(f"[*] Navigating to {url}")
-                wait_strat = _wait_strategy(url)
-                nav_timeout = nav_timeout_ms if nav_timeout_ms is not None else _get_timeout(url)
-                response = None
-                try:
-                    response = await page.goto(url, wait_until=wait_strat, timeout=nav_timeout)
-                    await asyncio.sleep(2)
-                except Exception as e:
-                    error_str = str(e)
-                    print(f"[!] Warning: Navigation to {url} timed out or failed. {error_str}")
+        should_retry = False
+        async with semaphore:
+            acquired = True
+            if throttle:
+                acquired = await throttle.acquire(url)
+                if not acquired:
                     if telemetry:
-                        telemetry.record_block(name, url, "Navigation Timeout / Error", error_str[:120])
+                        telemetry.record_block(name, url, "Cooldown Bypassed", "Domain in active cooldown")
                     return []
-                
-                # Check HTTP status block
-                if response:
-                    block_code = detect_http_block(response.status)
-                    if block_code:
-                        print(f"[!] Site {name} returned blocking HTTP status {response.status} ({block_code})")
-                        if throttle and response.status == 429:
-                            throttle.trip_circuit_breaker(url, "HTTP 429 Rate Limited", cooldown_seconds=300)
-                        if telemetry:
-                            telemetry.record_block(name, url, block_code, f"HTTP {response.status}")
-                        return []
-                
-                # Check DOM challenges / bot shields & attempt transient resolution
-                page_title = ""
-                page_text = ""
-                try:
-                    page_title = await page.title()
-                    page_text = await page.evaluate("() => document.body ? document.body.innerText.substring(0, 3000) : ''")
-                    dom_block = detect_dom_challenge(page_title, page_text, page.url)
-                    if dom_block:
-                        cleared = await resolve_transient_challenge(page, timeout_seconds=4.0)
-                        if not cleared:
-                            print(f"[!] Site {name} detected as blocked: {dom_block}")
-                            if telemetry:
-                                telemetry.record_block(name, page.url, dom_block, f"Title: {page_title}")
-                            return []
-                except Exception:
-                    pass
-                
-                # Detect page capacity if present
-                pinfo = extract_page_count(page_text)
-                if pinfo["page_count"] > 1 or pinfo["total_jobs"]:
-                    if telemetry:
-                        telemetry.record_page_count(name, pinfo["page_count"], pinfo.get("total_jobs"))
-                
-                card_sel = company.get("job_card_selector")
-                jobs = []
-                comp_countries = company.get("countries")
-                comp_country = comp_countries[0] if isinstance(comp_countries, list) and comp_countries else (comp_countries if isinstance(comp_countries, str) else None)
-                
-                if not card_sel:
-                    print(f"[*] No selectors defined for {name}. Using smart fallback to find job links...")
-                    jobs = await extract_links_smart_fallback(page, url, name, comp_country, priority=2)
-                    print(f"[*] Smart fallback found {len(jobs)} potential job links.")
-                    return jobs[:30]
 
-                cards = []
-                try:
-                    await page.wait_for_selector(card_sel, timeout=7000)
-                    cards = await page.locator(card_sel).all()
-                except Exception:
-                    cards = []
-
-                if not cards:
-                    log(f"[!] Primary card selector '{card_sel}' failed for {name}. Attempting smart fallback...")
-                    fb_jobs = await extract_links_smart_fallback(page, url, name, comp_country, priority=2)
-                    if fb_jobs:
-                        print(f"  [*] [HEURISTIC] Rescued {len(fb_jobs)} jobs for {name} using link heuristics.")
-                        if telemetry:
-                            telemetry.record_selector_drift(name, url, "card_selector", card_sel, f"Rescued {len(fb_jobs)} jobs via fallback", rescued=True, rescued_count=len(fb_jobs))
-                        return fb_jobs[:30]
-                    else:
-                        log(f"[!] Could not find any job cards ('{card_sel}') or links on this page.")
-                        if telemetry:
-                            telemetry.record_selector_drift(name, url, "card_selector", card_sel, "0 jobs found (card selector + fallback failed)", rescued=False)
-                        return []
-                log(f"[*] Found {len(cards)} job postings for {name}. Analyzing...")
-                
-                for idx, card in enumerate(cards[:30]):
-                    log(f"    - Processing card {idx+1}/{min(len(cards), 30)}...")
+            page = None
+            try:
+                async def _do_scrape_company():
+                    nonlocal page, should_retry
+                    page = await context.new_page()
+                    print(f"\n[*] Scraping Company: {name}...")
+                    print(f"[*] Navigating to {url}")
+                    wait_strat = _wait_strategy(url)
+                    nav_timeout = nav_timeout_ms if nav_timeout_ms is not None else _get_timeout(url)
+                    response = None
                     try:
-                        card_text = await card.text_content()
-                        if card_text:
-                            clower = card_text.lower()
-                            old_phrases = ["30+ days", "30 days", "month ago", "months ago", "60 days", "90 days"]
-                            if any(p in clower for p in old_phrases):
-                                log(f"  [-] Skipping old job (found date text in card)")
-                                continue
+                        response = await page.goto(url, wait_until=wait_strat, timeout=nav_timeout)
+                        await asyncio.sleep(2)
+                    except Exception as e:
+                        error_str = str(e)
+                        print(f"[!] Warning: Navigation to {url} timed out or failed. {error_str}")
+                        if throttle:
+                            throttle.record_failure(url, "Navigation Timeout / Error")
+                        if attempt + 1 < attempts and _is_retryable_nav_error(error_str):
+                            should_retry = True
+                            return []
+                        if telemetry:
+                            telemetry.record_block(name, url, "Navigation Timeout / Error", error_str[:120])
+                        return []
 
-                        loc_sel = company.get("location_selector")
-                        comp_loc = ""
-                        if loc_sel:
-                            try:
-                                loc_el = card.locator(loc_sel).first
-                                if await loc_el.count():
-                                    comp_loc = (await loc_el.text_content() or "").strip()
-                            except Exception:
-                                pass
-                        if not comp_loc:
-                            for fallback_sel in [".job-search-card__location", ".base-search-card__metadata span", ".companyLocation", "[data-testid='text-location']", ".job-location", ".location"]:
+                    # Check HTTP status block
+                    if response:
+                        block_code = detect_http_block(response.status)
+                        if block_code:
+                            print(f"[!] Site {name} returned blocking HTTP status {response.status} ({block_code})")
+                            if throttle:
+                                if response.status == 429:
+                                    throttle.record_failure(url, "HTTP 429 Rate Limited", status_code=429, trip_immediately=True, cooldown_seconds=300)
+                                elif response.status in (403, 500, 502, 503, 504):
+                                    throttle.record_failure(url, f"HTTP {response.status}", status_code=response.status)
+                            if attempt + 1 < attempts and response.status in (502, 503, 504):
+                                should_retry = True
+                                return []
+                            if telemetry:
+                                telemetry.record_block(name, url, block_code, f"HTTP {response.status}")
+                            return []
+
+                    # Check DOM challenges / bot shields & attempt transient resolution
+                    page_title = ""
+                    page_text = ""
+                    try:
+                        page_title = await page.title()
+                        page_text = await page.evaluate("() => document.body ? document.body.innerText.substring(0, 3000) : ''")
+                        dom_block = detect_dom_challenge(page_title, page_text, page.url)
+                        if dom_block:
+                            cleared = await resolve_transient_challenge(page, timeout_seconds=4.0)
+                            if not cleared:
+                                print(f"[!] Site {name} detected as blocked: {dom_block}")
+                                if throttle:
+                                    throttle.record_failure(page.url, dom_block)
+                                if telemetry:
+                                    telemetry.record_block(name, page.url, dom_block, f"Title: {page_title}")
+                                return []
+                    except Exception:
+                        pass
+
+                    if throttle:
+                        throttle.record_success(url)
+
+                    # Detect page capacity if present
+                    pinfo = extract_page_count(page_text)
+                    if pinfo["page_count"] > 1 or pinfo["total_jobs"]:
+                        if telemetry:
+                            telemetry.record_page_count(name, pinfo["page_count"], pinfo.get("total_jobs"))
+
+                    card_sel = company.get("job_card_selector")
+                    jobs = []
+                    comp_countries = company.get("countries")
+                    comp_country = comp_countries[0] if isinstance(comp_countries, list) and comp_countries else (comp_countries if isinstance(comp_countries, str) else None)
+
+                    if not card_sel:
+                        print(f"[*] No selectors defined for {name}. Using smart fallback to find job links...")
+                        jobs = await extract_links_smart_fallback(page, url, name, comp_country, priority=2)
+                        print(f"[*] Smart fallback found {len(jobs)} potential job links.")
+                        return jobs[:30]
+
+                    cards = []
+                    try:
+                        await page.wait_for_selector(card_sel, timeout=7000)
+                        cards = await page.locator(card_sel).all()
+                    except Exception:
+                        cards = []
+
+                    if not cards:
+                        log(f"[!] Primary card selector '{card_sel}' failed for {name}. Attempting smart fallback...")
+                        fb_jobs = await extract_links_smart_fallback(page, url, name, comp_country, priority=2)
+                        if fb_jobs:
+                            print(f"  [*] [HEURISTIC] Rescued {len(fb_jobs)} jobs for {name} using link heuristics.")
+                            if telemetry:
+                                telemetry.record_selector_drift(name, url, "card_selector", card_sel, f"Rescued {len(fb_jobs)} jobs via fallback", rescued=True, rescued_count=len(fb_jobs))
+                            return fb_jobs[:30]
+                        else:
+                            log(f"[!] Could not find any job cards ('{card_sel}') or links on this page.")
+                            if telemetry:
+                                telemetry.record_selector_drift(name, url, "card_selector", card_sel, "0 jobs found (card selector + fallback failed)", rescued=False)
+                            return []
+                    log(f"[*] Found {len(cards)} job postings for {name}. Analyzing...")
+
+                    for idx, card in enumerate(cards[:30]):
+                        log(f"    - Processing card {idx+1}/{min(len(cards), 30)}...")
+                        try:
+                            card_text = await card.text_content()
+                            if card_text:
+                                clower = card_text.lower()
+                                old_phrases = ["30+ days", "30 days", "month ago", "months ago", "60 days", "90 days"]
+                                if any(p in clower for p in old_phrases):
+                                    log(f"  [-] Skipping old job (found date text in card)")
+                                    continue
+
+                            loc_sel = company.get("location_selector")
+                            comp_loc = ""
+                            if loc_sel:
                                 try:
-                                    f_el = card.locator(fallback_sel).first
-                                    if await f_el.count():
-                                        txt = (await f_el.text_content() or "").strip()
-                                        if txt and len(txt) > 2 and "ago" not in txt.lower() and "apply" not in txt.lower():
-                                            comp_loc = txt
-                                            break
+                                    loc_el = card.locator(loc_sel).first
+                                    if await loc_el.count():
+                                        comp_loc = (await loc_el.text_content() or "").strip()
                                 except Exception:
                                     pass
+                            if not comp_loc:
+                                for fallback_sel in [".job-search-card__location", ".base-search-card__metadata span", ".companyLocation", "[data-testid='text-location']", ".job-location", ".location"]:
+                                    try:
+                                        f_el = card.locator(fallback_sel).first
+                                        if await f_el.count():
+                                            txt = (await f_el.text_content() or "").strip()
+                                            if txt and len(txt) > 2 and "ago" not in txt.lower() and "apply" not in txt.lower():
+                                                comp_loc = txt
+                                                break
+                                    except Exception:
+                                        pass
 
-                        title_sel = company.get("title_selector")
-                        title = ""
-                        if title_sel:
+                            title_sel = company.get("title_selector")
+                            title = ""
+                            if title_sel:
+                                try:
+                                    title_el = card.locator(title_sel).first
+                                    if await title_el.count():
+                                        title = (await title_el.text_content() or "").strip()
+                                except Exception:
+                                    pass
+                            if not title:
+                                card_txt = (await card.text_content() or "").strip()
+                                if card_txt:
+                                    title = card_txt.split("\n")[0].strip()
+                            if not title:
+                                title = "Unknown Title"
+
+                            c_sel = company.get("company_selector")
+                            if c_sel and await card.locator(c_sel).count():
+                                company_text = await card.locator(c_sel).first.text_content()
+                            else:
+                                company_text = name
+
+                            job_href = None
                             try:
-                                title_el = card.locator(title_sel).first
-                                if await title_el.count():
-                                    title = (await title_el.text_content() or "").strip()
+                                card_tag = await card.evaluate("el => el.tagName.toLowerCase()")
+                                if card_tag == "a":
+                                    c_href = await card.get_attribute("href")
+                                    if c_href:
+                                        job_href = c_href
                             except Exception:
                                 pass
-                        if not title:
-                            card_txt = (await card.text_content() or "").strip()
-                            if card_txt:
-                                title = card_txt.split("\n")[0].strip()
-                        if not title:
-                            title = "Unknown Title"
-                        
-                        c_sel = company.get("company_selector")
-                        if c_sel and await card.locator(c_sel).count():
-                            company_text = await card.locator(c_sel).first.text_content()
-                        else:
-                            company_text = name
-                            
-                        job_href = None
-                        try:
-                            card_tag = await card.evaluate("el => el.tagName.toLowerCase()")
-                            if card_tag == "a":
-                                c_href = await card.get_attribute("href")
-                                if c_href:
-                                    job_href = c_href
+
+                            if not job_href:
+                                url_el = card.locator(company.get("job_url_selector") or "a").first
+                                if await url_el.count():
+                                    job_href = await url_el.get_attribute("href")
+
+                            if not job_href:
+                                links = await card.locator("a").all()
+                                for link in links:
+                                    href = await link.get_attribute("href")
+                                    if href and is_likely_job_url(href, url):
+                                        job_href = href
+                                        break
+
+                            if not job_href:
+                                job_href = await extract_fallback_link(card, url)
+
+                            if job_href and not job_href.startswith('http'):
+                                job_href = urljoin(url, job_href)
+
+                            if not job_href or not is_likely_job_url(job_href, url) or is_non_job_url(job_href):
+                                if telemetry:
+                                    telemetry.record_selector_drift(name, url, "link_selector", company.get("job_url_selector") or "a", "No valid job link found; card dropped")
+                                continue
+
+                            jobs.append({
+                                "title": title.strip(),
+                                "company": company_text.strip(),
+                                "url": job_href,
+                                "location": comp_loc,
+                                "country": comp_country,
+                                "priority": 1
+                            })
                         except Exception:
-                            pass
-
-                        if not job_href:
-                            url_el = card.locator(company.get("job_url_selector") or "a").first
-                            if await url_el.count():
-                                job_href = await url_el.get_attribute("href")
-                        
-                        if not job_href:
-                            links = await card.locator("a").all()
-                            for link in links:
-                                href = await link.get_attribute("href")
-                                if href and is_likely_job_url(href, url):
-                                    job_href = href
-                                    break
-
-                        if not job_href:
-                            job_href = await extract_fallback_link(card, url)
-                                    
-                        if job_href and not job_href.startswith('http'):
-                            job_href = urljoin(url, job_href)
-                            
-                        if not job_href or not is_likely_job_url(job_href, url) or is_non_job_url(job_href):
-                            if telemetry:
-                                telemetry.record_selector_drift(name, url, "link_selector", company.get("job_url_selector") or "a", "No valid job link found; card dropped")
                             continue
 
-                        jobs.append({
-                            "title": title.strip(),
-                            "company": company_text.strip(),
-                            "url": job_href,
-                            "location": comp_loc,
-                            "country": comp_country,
-                            "priority": 1
-                        })
+                    return jobs
+
+                if op_timeout_sec and op_timeout_sec > 0:
+                    res = await asyncio.wait_for(_do_scrape_company(), timeout=op_timeout_sec)
+                else:
+                    res = await _do_scrape_company()
+                if not should_retry:
+                    return res
+            except asyncio.TimeoutError:
+                print(f"[!] Company scrape operation timed out after {op_timeout_sec}s for {name} ({url})")
+                if throttle:
+                    throttle.record_failure(url, "Navigation Timeout / Error")
+                if attempt + 1 < attempts:
+                    should_retry = True
+                else:
+                    if telemetry:
+                        telemetry.record_block(name, url, "Navigation Timeout / Error", f"Exceeded {op_timeout_sec}s active scrape limit")
+                    return []
+            finally:
+                if page:
+                    try:
+                        await page.close()
                     except Exception:
-                        continue
-                
-                return jobs
+                        pass
+                if throttle and acquired:
+                    throttle.release(url)
 
-            if op_timeout_sec and op_timeout_sec > 0:
-                return await asyncio.wait_for(_do_scrape_company(), timeout=op_timeout_sec)
-            return await _do_scrape_company()
-        except asyncio.TimeoutError:
-            print(f"[!] Company scrape operation timed out after {op_timeout_sec}s for {name} ({url})")
-            if telemetry:
-                telemetry.record_block(name, url, "Navigation Timeout / Error", f"Exceeded {op_timeout_sec}s active scrape limit")
-            return []
-        finally:
-            if page:
-                try:
-                    await page.close()
-                except Exception:
-                    pass
+        if should_retry and attempt + 1 < attempts:
             if throttle:
-                throttle.release(url)
+                in_cd, _, _ = throttle.is_in_cooldown(url)
+                if in_cd:
+                    return []
+            await asyncio.sleep(_retry_backoff_delay(attempt))
+
+    return []
 
 
-async def scrape_site(context, site_name, site_info, config, search_term, location, semaphore, telemetry=None, target_page=1, skip_page_one=False, detect_pages_only=False, throttle=None, nav_timeout_ms=None):
+async def scrape_site(context, site_name, site_info, config, search_term, location, semaphore, telemetry=None, target_page=1, skip_page_one=False, detect_pages_only=False, throttle=None, nav_timeout_ms=None, max_retries: int = 1):
     search_url_pattern = config.get("search_url")
-    if not search_url_pattern: 
+    if not search_url_pattern:
         log(f"[!] No search_url pattern for {site_name}")
         return []
-        
+
     effective_page = target_page
     if skip_page_one and effective_page == 1:
         effective_page = 2
@@ -679,285 +769,322 @@ async def scrape_site(context, site_name, site_info, config, search_term, locati
                 telemetry.record_block(site_name, url, "Cooldown Bypassed", f"{reason} ({rem:.0f}s left)")
             return []
 
-    async with semaphore:
+    attempts = max(1, int(max_retries) + 1)
+    for attempt in range(attempts):
         if throttle:
-            acquired = await throttle.acquire(url)
-            if not acquired:
+            in_cd, rem, reason = throttle.is_in_cooldown(url)
+            if in_cd:
                 if telemetry:
-                    telemetry.record_block(site_name, url, "Cooldown Bypassed", "Domain in active cooldown")
+                    telemetry.record_block(site_name, url, "Cooldown Bypassed", f"{reason} ({rem:.0f}s left)")
                 return []
 
-        page = None
-        try:
-            page = await context.new_page()
-            log(f"  [*] Starting: {site_name} ('{search_term}' in '{location}' - Page {effective_page})")
-            print(f"[*] Navigating to {url}")
-            wait_strat = _wait_strategy(url)
-            nav_timeout = nav_timeout_ms if nav_timeout_ms is not None else _get_timeout(url)
-            response = None
+        should_retry = False
+        async with semaphore:
+            acquired = True
+            if throttle:
+                acquired = await throttle.acquire(url)
+                if not acquired:
+                    if telemetry:
+                        telemetry.record_block(site_name, url, "Cooldown Bypassed", "Domain in active cooldown")
+                    return []
+
+            page = None
             try:
-                response = await page.goto(url, wait_until=wait_strat, timeout=nav_timeout)
-                await asyncio.sleep(2)
-            except Exception as e:
-                error_str = str(e)
-                print(f"[!] Warning: Navigation to {url} timed out or failed. {error_str}")
-                if telemetry:
-                    telemetry.record_block(site_name, url, "Navigation Timeout / Error", error_str[:120])
-                await page.close()
-                return []
-
-            # Check HTTP status block
-            if response:
-                block_code = detect_http_block(response.status)
-                if block_code:
-                    print(f"[!] Site {site_name} returned blocking HTTP status {response.status} ({block_code})")
-                    if throttle and response.status == 429:
-                        throttle.trip_circuit_breaker(url, "HTTP 429 Rate Limited", cooldown_seconds=300)
-                    if telemetry:
-                        telemetry.record_block(site_name, url, block_code, f"HTTP {response.status}")
-                    await page.close()
-                    return []
-
-            # Check DOM challenges & attempt transient challenge resolution
-            page_title = ""
-            page_text = ""
-            try:
-                page_title = await page.title()
-                page_text = await page.evaluate("() => document.body ? document.body.innerText.substring(0, 3000) : ''")
-            except Exception:
-                pass
-
-            dom_block = detect_dom_challenge(page_title, page_text, page.url)
-            if dom_block:
-                cleared = await resolve_transient_challenge(page, timeout_seconds=4.0)
-                if not cleared:
-                    print(f"[!] Site {site_name} detected as blocked: {dom_block}")
-                    if telemetry:
-                        telemetry.record_block(site_name, page.url, dom_block, f"Title: {page_title}")
-                    await page.close()
-                    return []
-
-            # Extract page count & capacity telemetry
-            pagination_sel = config.get("pagination_selector")
-            pagination_links = []
-            if pagination_sel:
+                page = await context.new_page()
+                log(f"  [*] Starting: {site_name} ('{search_term}' in '{location}' - Page {effective_page})")
+                print(f"[*] Navigating to {url}")
+                wait_strat = _wait_strategy(url)
+                nav_timeout = nav_timeout_ms if nav_timeout_ms is not None else _get_timeout(url)
+                response = None
                 try:
-                    elements = await page.locator(pagination_sel).all()
-                    for el in elements:
-                        txt = (await el.text_content() or "").strip()
-                        if txt:
-                            pagination_links.append(txt)
-                except Exception:
-                    pass
-            items_per_page = config.get("items_per_page", 25)
-            pinfo = extract_page_count(page_text, pagination_links, items_per_page=items_per_page)
-            if telemetry:
-                telemetry.record_page_count(site_name, pinfo["page_count"], pinfo.get("total_jobs"))
-
-            if detect_pages_only:
-                print(f"  [*] [Detect-Only] {site_name}: {pinfo['page_count']} page(s) detected (~{pinfo.get('total_jobs')} listings)")
-                await page.close()
-                return []
-                
-            # If site requires dynamic search input typing (e.g. Layoffs & Hires)
-            search_input_sel = config.get("search_input_selector")
-            if search_input_sel:
-                try:
-                    await page.wait_for_selector(search_input_sel, timeout=7000)
-                    input_el = page.locator(search_input_sel).first
-                    if await input_el.count():
-                        log(f"  [*] Typing search query '{search_term}' into '{search_input_sel}'...")
-                        await input_el.fill(search_term)
-                        await asyncio.sleep(1.0)
+                    response = await page.goto(url, wait_until=wait_strat, timeout=nav_timeout)
+                    await asyncio.sleep(2)
                 except Exception as e:
-                    log(f"[!] Warning: Failed to type into search input '{search_input_sel}': {e}")
+                    error_str = str(e)
+                    print(f"[!] Warning: Navigation to {url} timed out or failed. {error_str}")
+                    if throttle:
+                        throttle.record_failure(url, "Navigation Timeout / Error")
+                    if attempt + 1 < attempts and _is_retryable_nav_error(error_str):
+                        should_retry = True
+                    else:
+                        if telemetry:
+                            telemetry.record_block(site_name, url, "Navigation Timeout / Error", error_str[:120])
+                        return []
 
-            # Wait for job cards to load
-            card_sel = config.get("job_card_selector")
-            cards = []
-            if card_sel:
-                try:
-                    await page.wait_for_selector(card_sel, timeout=7000)
-                    cards = await page.locator(card_sel).all()
-                except Exception:
-                    cards = []
+                if not should_retry:
+                    # Check HTTP status block
+                    if response:
+                        block_code = detect_http_block(response.status)
+                        if block_code:
+                            print(f"[!] Site {site_name} returned blocking HTTP status {response.status} ({block_code})")
+                            if throttle:
+                                if response.status == 429:
+                                    throttle.record_failure(url, "HTTP 429 Rate Limited", status_code=429, trip_immediately=True, cooldown_seconds=300)
+                                elif response.status in (403, 500, 502, 503, 504):
+                                    throttle.record_failure(url, f"HTTP {response.status}", status_code=response.status)
+                            if attempt + 1 < attempts and response.status in (502, 503, 504):
+                                should_retry = True
+                            else:
+                                if telemetry:
+                                    telemetry.record_block(site_name, url, block_code, f"HTTP {response.status}")
+                                return []
 
-            # If site has an expandable results pane (e.g. Layoffs & Hires "Show more" button)
-            expand_btn_sel = config.get("expand_button_selector")
-            if expand_btn_sel:
-                try:
-                    expand_btn = page.locator(expand_btn_sel).first
-                    if await expand_btn.count():
-                        btn_txt = (await expand_btn.text_content() or "").strip()
-                        log(f"  [*] Expanding results via '{expand_btn_sel}' ({btn_txt})...")
-                        await expand_btn.click()
-                        await asyncio.sleep(0.5)
-                        if card_sel:
-                            cards = await page.locator(card_sel).all()
-                except Exception as e:
-                    log(f"  [-] Expand button '{expand_btn_sel}' not clicked or not present: {e}")
-
-            if not cards:
-                rescued_sel, fb_cards = await find_fallback_cards(page)
-                if fb_cards:
-                    print(f"  [*] [HEURISTIC] Primary selector '{card_sel}' yielded 0 cards for {site_name}. Rescued {len(fb_cards)} cards using '{rescued_sel}'.")
-                    cards = fb_cards
-                    if telemetry:
-                        telemetry.record_selector_drift(site_name, url, "card_selector", card_sel or "None", f"Rescued {len(cards)} cards using '{rescued_sel}'", rescued=True, rescued_count=len(cards))
-                else:
-                    print(f"[!] Could not find any job cards ('{card_sel}') on this page.")
-                    if telemetry:
-                        telemetry.record_selector_drift(site_name, url, "card_selector", card_sel or "None", "0 cards found (primary + fallback failed)", rescued=False)
-                    await page.close()
-                    return []
-
-            log(f"[*] Found {len(cards)} job cards. Analyzing...")
-            
-            max_cards = config.get("max_cards", 60 if config.get("expand_button_selector") else 30)
-            jobs = []
-            for idx, card in enumerate(cards[:max_cards]):
-                log(f"    - Processing card {idx+1}/{min(len(cards), max_cards)}...")
-                try:
-                    card_text = await card.text_content()
-                    if card_text:
-                        clower = card_text.lower()
-                        old_phrases = ["30+ days", "30 days", "month ago", "months ago", "60 days", "90 days"]
-                        if any(p in clower for p in old_phrases):
-                            continue
-
-                    title_sel = config.get("title_selector")
-                    title = ""
-                    if title_sel:
-                        try:
-                            title_el = card.locator(title_sel).first
-                            if await title_el.count():
-                                title = (await title_el.text_content() or "").strip()
-                        except Exception:
-                            pass
-                    if not title or title == "Unknown Title":
-                        fb_title = await extract_fallback_title(card)
-                        if fb_title:
-                            title = fb_title
-                        else:
-                            title = "Unknown Title"
-                            if telemetry:
-                                telemetry.record_selector_drift(site_name, url, "title_selector", title_sel or "None", "Fell back to 'Unknown Title'")
-
-                    comp_sel = config.get("company_selector")
-                    company = ""
-                    if comp_sel:
-                        try:
-                            company_el = card.locator(comp_sel).first
-                            if await company_el.count():
-                                company = (await company_el.text_content() or "").strip()
-                        except Exception:
-                            pass
-                    if not company or company == "Unknown Company":
-                        fb_comp = await extract_fallback_company(card, candidate_title=title)
-                        if fb_comp:
-                            company = fb_comp
-                        else:
-                            company = "Unknown Company"
-                    
-                    loc_sel = config.get("location_selector")
-                    card_location = ""
-                    if loc_sel:
-                        try:
-                            loc_el = card.locator(loc_sel).first
-                            if await loc_el.count():
-                                card_location = (await loc_el.text_content() or "").strip()
-                        except Exception:
-                            pass
-                    if not card_location:
-                        card_location = await extract_fallback_location(card)
-
-                    job_href = None
+                if not should_retry:
+                    # Check DOM challenges & attempt transient challenge resolution
+                    page_title = ""
+                    page_text = ""
                     try:
-                        card_tag = await card.evaluate("el => el.tagName.toLowerCase()")
-                        if card_tag == "a":
-                            c_href = await card.get_attribute("href")
-                            if c_href:
-                                job_href = c_href
+                        page_title = await page.title()
+                        page_text = await page.evaluate("() => document.body ? document.body.innerText.substring(0, 3000) : ''")
                     except Exception:
                         pass
 
-                    if not job_href:
-                        links = await card.locator("a").all()
-                        for link in links:
-                            href = await link.get_attribute("href")
-                            if href and ("/job/" in href or "/post/" in href or "/jobs/" in href):
-                                if not is_non_job_url(href):
-                                    job_href = href
-                                    break
-                    
-                    if not job_href:
-                        j_sel = config.get("job_url_selector")
-                        if j_sel:
-                            url_el = card.locator(j_sel).first
-                            if await url_el.count():
-                                job_href = await url_el.get_attribute("href")
+                    dom_block = detect_dom_challenge(page_title, page_text, page.url)
+                    if dom_block:
+                        cleared = await resolve_transient_challenge(page, timeout_seconds=4.0)
+                        if not cleared:
+                            print(f"[!] Site {site_name} detected as blocked: {dom_block}")
+                            if throttle:
+                                throttle.record_failure(page.url, dom_block)
+                            if telemetry:
+                                telemetry.record_block(site_name, page.url, dom_block, f"Title: {page_title}")
+                            return []
 
-                    if not job_href:
-                        job_href = await extract_fallback_link(card, url)
-                    
-                    if job_href and not job_href.startswith('http'):
-                        job_href = urljoin(url, job_href)
-                        
-                    if not job_href or not is_likely_job_url(job_href, url, allow_career_portals=config.get("is_career_directory", False)) or is_non_job_url(job_href):
-                        if telemetry:
-                            telemetry.record_selector_drift(site_name, url, "link_selector", config.get("job_url_selector") or "a", "No valid job link found; card dropped to prevent search URL poisoning")
-                        continue
+                    if throttle:
+                        throttle.record_success(url)
 
-                    title = title.strip()
-                    if company and company.strip() and company.strip() != "Unknown Company":
-                        company = company.strip()
-                    else:
+                    # Extract page count & capacity telemetry
+                    pagination_sel = config.get("pagination_selector")
+                    pagination_links = []
+                    if pagination_sel:
                         try:
-                            all_text_elements = await card.locator("span").all_text_contents()
-                            for t in all_text_elements:
-                                if t and len(t.strip()) > 3 and "Apply" not in t and "ago" not in t and t.strip() != card_location:
-                                    company = t.strip()
-                                    break
+                            elements = await page.locator(pagination_sel).all()
+                            for el in elements:
+                                txt = (await el.text_content() or "").strip()
+                                if txt:
+                                    pagination_links.append(txt)
                         except Exception:
                             pass
+                    items_per_page = config.get("items_per_page", 25)
+                    pinfo = extract_page_count(page_text, pagination_links, items_per_page=items_per_page)
+                    if telemetry:
+                        telemetry.record_page_count(site_name, pinfo["page_count"], pinfo.get("total_jobs"))
 
-                    # Directory format specialization (e.g. Layoffs & Hires)
-                    if config.get("is_career_directory"):
-                        if not company or company == "Unknown Company":
-                            company = title
-                        job_count_str = ""
+                    if detect_pages_only:
+                        print(f"  [*] [Detect-Only] {site_name}: {pinfo['page_count']} page(s) detected (~{pinfo.get('total_jobs')} listings)")
+                        return []
+
+                    # If site requires dynamic search input typing (e.g. Layoffs & Hires)
+                    search_input_sel = config.get("search_input_selector")
+                    if search_input_sel:
                         try:
-                            cnt_el = card.locator(".matches-n, [class*='is-hire'], [class*='num']").first
-                            if await cnt_el.count():
-                                job_count_str = (await cnt_el.text_content() or "").strip()
+                            await page.wait_for_selector(search_input_sel, timeout=7000)
+                            input_el = page.locator(search_input_sel).first
+                            if await input_el.count():
+                                log(f"  [*] Typing search query '{search_term}' into '{search_input_sel}'...")
+                                await input_el.fill(search_term)
+                                await asyncio.sleep(1.0)
+                        except Exception as e:
+                            log(f"[!] Warning: Failed to type into search input '{search_input_sel}': {e}")
+
+                    # Wait for job cards to load
+                    card_sel = config.get("job_card_selector")
+                    cards = []
+                    if card_sel:
+                        try:
+                            await page.wait_for_selector(card_sel, timeout=7000)
+                            cards = await page.locator(card_sel).all()
                         except Exception:
-                            pass
-                        title = f"{search_term} ({job_count_str})" if job_count_str else f"{search_term} ({company})"
-                        if not card_location:
-                            card_location = location
-                    
-                    jobs.append({
-                        "title": title,
-                        "company": company,
-                        "url": job_href,
-                        "location": card_location,
-                        "country": None,
-                        "searched_location": location,
-                        "priority": 1
-                    })
-                except Exception as e:
-                    print(f"[!] Error parsing card {idx}: {e}")
-                    continue
-                    
-            await page.close()
-            print(f"  [+] Finished: {site_name} ('{search_term}' in '{location}' - Page {effective_page}). Found {len(jobs)} jobs.")
-            return jobs
-        finally:
+                            cards = []
+
+                    # If site has an expandable results pane (e.g. Layoffs & Hires "Show more" button)
+                    expand_btn_sel = config.get("expand_button_selector")
+                    if expand_btn_sel:
+                        try:
+                            expand_btn = page.locator(expand_btn_sel).first
+                            if await expand_btn.count():
+                                btn_txt = (await expand_btn.text_content() or "").strip()
+                                log(f"  [*] Expanding results via '{expand_btn_sel}' ({btn_txt})...")
+                                await expand_btn.click()
+                                await asyncio.sleep(0.5)
+                                if card_sel:
+                                    cards = await page.locator(card_sel).all()
+                        except Exception as e:
+                            log(f"  [-] Expand button '{expand_btn_sel}' not clicked or not present: {e}")
+
+                    if not cards:
+                        rescued_sel, fb_cards = await find_fallback_cards(page)
+                        if fb_cards:
+                            print(f"  [*] [HEURISTIC] Primary selector '{card_sel}' yielded 0 cards for {site_name}. Rescued {len(fb_cards)} cards using '{rescued_sel}'.")
+                            cards = fb_cards
+                            if telemetry:
+                                telemetry.record_selector_drift(site_name, url, "card_selector", card_sel or "None", f"Rescued {len(cards)} cards using '{rescued_sel}'", rescued=True, rescued_count=len(cards))
+                        else:
+                            print(f"[!] Could not find any job cards ('{card_sel}') on this page.")
+                            if telemetry:
+                                telemetry.record_selector_drift(site_name, url, "card_selector", card_sel or "None", "0 cards found (primary + fallback failed)", rescued=False)
+                            return []
+
+                    log(f"[*] Found {len(cards)} job cards. Analyzing...")
+
+                    max_cards = config.get("max_cards", 60 if config.get("expand_button_selector") else 30)
+                    jobs = []
+                    for idx, card in enumerate(cards[:max_cards]):
+                        log(f"    - Processing card {idx+1}/{min(len(cards), max_cards)}...")
+                        try:
+                            card_text = await card.text_content()
+                            if card_text:
+                                clower = card_text.lower()
+                                old_phrases = ["30+ days", "30 days", "month ago", "months ago", "60 days", "90 days"]
+                                if any(p in clower for p in old_phrases):
+                                    continue
+
+                            title_sel = config.get("title_selector")
+                            title = ""
+                            if title_sel:
+                                try:
+                                    title_el = card.locator(title_sel).first
+                                    if await title_el.count():
+                                        title = (await title_el.text_content() or "").strip()
+                                except Exception:
+                                    pass
+                            if not title or title == "Unknown Title":
+                                fb_title = await extract_fallback_title(card)
+                                if fb_title:
+                                    title = fb_title
+                                else:
+                                    title = "Unknown Title"
+                                    if telemetry:
+                                        telemetry.record_selector_drift(site_name, url, "title_selector", title_sel or "None", "Fell back to 'Unknown Title'")
+
+                            comp_sel = config.get("company_selector")
+                            company = ""
+                            if comp_sel:
+                                try:
+                                    company_el = card.locator(comp_sel).first
+                                    if await company_el.count():
+                                        company = (await company_el.text_content() or "").strip()
+                                except Exception:
+                                    pass
+                            if not company or company == "Unknown Company":
+                                fb_comp = await extract_fallback_company(card, candidate_title=title)
+                                if fb_comp:
+                                    company = fb_comp
+                                else:
+                                    company = "Unknown Company"
+
+                            loc_sel = config.get("location_selector")
+                            card_location = ""
+                            if loc_sel:
+                                try:
+                                    loc_el = card.locator(loc_sel).first
+                                    if await loc_el.count():
+                                        card_location = (await loc_el.text_content() or "").strip()
+                                except Exception:
+                                    pass
+                            if not card_location:
+                                card_location = await extract_fallback_location(card)
+
+                            job_href = None
+                            try:
+                                card_tag = await card.evaluate("el => el.tagName.toLowerCase()")
+                                if card_tag == "a":
+                                    c_href = await card.get_attribute("href")
+                                    if c_href:
+                                        job_href = c_href
+                            except Exception:
+                                pass
+
+                            if not job_href:
+                                links = await card.locator("a").all()
+                                for link in links:
+                                    href = await link.get_attribute("href")
+                                    if href and ("/job/" in href or "/post/" in href or "/jobs/" in href):
+                                        if not is_non_job_url(href):
+                                            job_href = href
+                                            break
+
+                            if not job_href:
+                                j_sel = config.get("job_url_selector")
+                                if j_sel:
+                                    url_el = card.locator(j_sel).first
+                                    if await url_el.count():
+                                        job_href = await url_el.get_attribute("href")
+
+                            if not job_href:
+                                job_href = await extract_fallback_link(card, url)
+
+                            if job_href and not job_href.startswith('http'):
+                                job_href = urljoin(url, job_href)
+
+                            if not job_href or not is_likely_job_url(job_href, url, allow_career_portals=config.get("is_career_directory", False)) or is_non_job_url(job_href):
+                                if telemetry:
+                                    telemetry.record_selector_drift(site_name, url, "link_selector", config.get("job_url_selector") or "a", "No valid job link found; card dropped to prevent search URL poisoning")
+                                continue
+
+                            title = title.strip()
+                            if company and company.strip() and company.strip() != "Unknown Company":
+                                company = company.strip()
+                            else:
+                                try:
+                                    all_text_elements = await card.locator("span").all_text_contents()
+                                    for t in all_text_elements:
+                                        if t and len(t.strip()) > 3 and "Apply" not in t and "ago" not in t and t.strip() != card_location:
+                                            company = t.strip()
+                                            break
+                                except Exception:
+                                    pass
+
+                            # Directory format specialization (e.g. Layoffs & Hires)
+                            if config.get("is_career_directory"):
+                                if not company or company == "Unknown Company":
+                                    company = title
+                                job_count_str = ""
+                                try:
+                                    cnt_el = card.locator(".matches-n, [class*='is-hire'], [class*='num']").first
+                                    if await cnt_el.count():
+                                        job_count_str = (await cnt_el.text_content() or "").strip()
+                                except Exception:
+                                    pass
+                                title = f"{search_term} ({job_count_str})" if job_count_str else f"{search_term} ({company})"
+                                if not card_location:
+                                    card_location = location
+
+                            jobs.append({
+                                "title": title,
+                                "company": company,
+                                "url": job_href,
+                                "location": card_location,
+                                "country": None,
+                                "searched_location": location,
+                                "priority": 1
+                            })
+                        except Exception as e:
+                            print(f"[!] Error parsing card {idx}: {e}")
+                            continue
+
+                    print(f"  [+] Finished: {site_name} ('{search_term}' in '{location}' - Page {effective_page}). Found {len(jobs)} jobs.")
+                    return jobs
+            finally:
+                if page:
+                    try:
+                        await page.close()
+                    except Exception:
+                        pass
+                if throttle and acquired:
+                    throttle.release(url)
+
+        if should_retry and attempt + 1 < attempts:
             if throttle:
-                throttle.release(url)
+                in_cd, _, _ = throttle.is_in_cooldown(url)
+                if in_cd:
+                    return []
+            await asyncio.sleep(_retry_backoff_delay(attempt))
+
+    return []
 
 
-async def fetch_job_description(context, job_url, semaphore, blacklist_set=None, telemetry=None, throttle=None, nav_timeout_ms=30000, op_timeout_sec=45.0):
+async def fetch_job_description(context, job_url, semaphore, blacklist_set=None, telemetry=None, throttle=None, nav_timeout_ms=30000, op_timeout_sec=45.0, max_retries: int = 1):
     if blacklist_set and is_blacklisted(job_url, "", blacklist_set):
         if telemetry:
             telemetry.record_blacklist_skip(job_url, "JD URL blacklisted")
@@ -975,88 +1102,133 @@ async def fetch_job_description(context, job_url, semaphore, blacklist_set=None,
             telemetry.record_block("Unknown", job_url, "DNS / Unreachable", "Domain unreachable for JD")
         return ""
 
-    async with semaphore:
+    attempts = max(1, int(max_retries) + 1)
+    for attempt in range(attempts):
         if throttle:
-            acquired = await throttle.acquire(job_url)
-            if not acquired:
+            in_cd, rem, reason = throttle.is_in_cooldown(job_url)
+            if in_cd:
                 if telemetry:
-                    telemetry.record_block("Unknown", job_url, "Cooldown Bypassed", "Domain in active cooldown")
+                    telemetry.record_block("Unknown", job_url, "Cooldown Bypassed", f"{reason} ({rem:.0f}s left)")
                 return ""
 
-        page = None
-        try:
-            async def _do_fetch():
-                nonlocal page
-                page = await context.new_page()
-                print(f"  [-] Fetching JD from {job_url}")
-                response = await page.goto(job_url, wait_until="domcontentloaded", timeout=nav_timeout_ms)
-                
-                if response:
-                    block_code = detect_http_block(response.status)
-                    if block_code:
-                        if throttle and response.status == 429:
-                            throttle.trip_circuit_breaker(job_url, "HTTP 429 Rate Limited", cooldown_seconds=300)
-                        if telemetry:
-                            telemetry.record_block("Unknown", job_url, block_code, f"HTTP {response.status}")
-                        return ""
-
-                page_title = await page.title()
-                body_sample = await page.evaluate("() => document.body ? document.body.innerText.substring(0, 1000) : ''")
-                dom_block = detect_dom_challenge(page_title, body_sample, page.url)
-                if dom_block:
-                    cleared = await resolve_transient_challenge(page, timeout_seconds=4.0)
-                    if not cleared:
-                        if telemetry:
-                            telemetry.record_block("Unknown", job_url, dom_block, f"Title: {page_title}")
-                        return ""
-
-                return await page.evaluate('''() => {
-                    const noiseSelectors = [
-                        'nav', 'footer', 'aside', 'header', 'button', 'script', 'style',
-                        '.nav', '.footer', '.header', '.menu', '.sidebar', '.ad',
-                        '[role="banner"]', '[role="navigation"]', '[role="contentinfo"]'
-                    ];
-                    
-                    const body = document.body.cloneNode(true);
-                    noiseSelectors.forEach(sel => {
-                        const elements = body.querySelectorAll(sel);
-                        elements.forEach(el => el.remove());
-                    });
-                    
-                    const main = body.querySelector('main') || body.querySelector('article') || body.querySelector('[role="main"]');
-                    if (main) {
-                        return main.innerText;
-                    }
-                    
-                    return body.innerText;
-                }''')
-
-            if op_timeout_sec and op_timeout_sec > 0:
-                return await asyncio.wait_for(_do_fetch(), timeout=op_timeout_sec)
-            return await _do_fetch()
-        except asyncio.TimeoutError:
-            print(f"  [!] Timeout fetching JD for {job_url} (exceeded {op_timeout_sec}s active limit)")
-            if telemetry:
-                telemetry.record_block("Unknown", job_url, "JD Fetch Timeout", f"Exceeded {op_timeout_sec}s active limit")
-            return ""
-        except Exception as e:
-            print(f"  [!] Failed to load JD: {e}")
-            if telemetry:
-                telemetry.record_block("Unknown", job_url, "JD Fetch Error", str(e)[:100])
-            return ""
-        finally:
-            if page:
-                try:
-                    await page.close()
-                except Exception:
-                    pass
+        should_retry = False
+        async with semaphore:
+            acquired = True
             if throttle:
-                throttle.release(job_url)
+                acquired = await throttle.acquire(job_url)
+                if not acquired:
+                    if telemetry:
+                        telemetry.record_block("Unknown", job_url, "Cooldown Bypassed", "Domain in active cooldown")
+                    return ""
+
+            page = None
+            try:
+                async def _do_fetch():
+                    nonlocal page, should_retry
+                    page = await context.new_page()
+                    print(f"  [-] Fetching JD from {job_url}")
+                    response = await page.goto(job_url, wait_until="domcontentloaded", timeout=nav_timeout_ms)
+
+                    if response:
+                        block_code = detect_http_block(response.status)
+                        if block_code:
+                            if throttle:
+                                if response.status == 429:
+                                    throttle.record_failure(job_url, "HTTP 429 Rate Limited", status_code=429, trip_immediately=True, cooldown_seconds=300)
+                                elif response.status in (403, 500, 502, 503, 504):
+                                    throttle.record_failure(job_url, f"HTTP {response.status}", status_code=response.status)
+                            if attempt + 1 < attempts and response.status in (502, 503, 504):
+                                should_retry = True
+                                return ""
+                            if telemetry:
+                                telemetry.record_block("Unknown", job_url, block_code, f"HTTP {response.status}")
+                            return ""
+
+                    page_title = await page.title()
+                    body_sample = await page.evaluate("() => document.body ? document.body.innerText.substring(0, 1000) : ''")
+                    dom_block = detect_dom_challenge(page_title, body_sample, page.url)
+                    if dom_block:
+                        cleared = await resolve_transient_challenge(page, timeout_seconds=4.0)
+                        if not cleared:
+                            if throttle:
+                                throttle.record_failure(page.url, dom_block)
+                            if telemetry:
+                                telemetry.record_block("Unknown", job_url, dom_block, f"Title: {page_title}")
+                            return ""
+
+                    if throttle:
+                        throttle.record_success(job_url)
+
+                    return await page.evaluate('''() => {
+                        const noiseSelectors = [
+                            'nav', 'footer', 'aside', 'header', 'button', 'script', 'style',
+                            '.nav', '.footer', '.header', '.menu', '.sidebar', '.ad',
+                            '[role="banner"]', '[role="navigation"]', '[role="contentinfo"]'
+                        ];
+                        
+                        const body = document.body.cloneNode(true);
+                        noiseSelectors.forEach(sel => {
+                            const elements = body.querySelectorAll(sel);
+                            elements.forEach(el => el.remove());
+                        });
+                        
+                        const main = body.querySelector('main') || body.querySelector('article') || body.querySelector('[role="main"]');
+                        if (main) {
+                            return main.innerText;
+                        }
+                        
+                        return body.innerText;
+                    }''')
+
+                if op_timeout_sec and op_timeout_sec > 0:
+                    res = await asyncio.wait_for(_do_fetch(), timeout=op_timeout_sec)
+                else:
+                    res = await _do_fetch()
+                if not should_retry:
+                    return res
+            except asyncio.TimeoutError:
+                print(f"  [!] Timeout fetching JD for {job_url} (exceeded {op_timeout_sec}s active limit)")
+                if throttle:
+                    throttle.record_failure(job_url, "JD Fetch Timeout")
+                if attempt + 1 < attempts:
+                    should_retry = True
+                else:
+                    if telemetry:
+                        telemetry.record_block("Unknown", job_url, "JD Fetch Timeout", f"Exceeded {op_timeout_sec}s active limit")
+                    return ""
+            except Exception as e:
+                error_str = str(e)
+                print(f"  [!] Failed to load JD: {e}")
+                if throttle:
+                    throttle.record_failure(job_url, "JD Fetch Error")
+                if attempt + 1 < attempts and _is_retryable_nav_error(error_str):
+                    should_retry = True
+                else:
+                    if telemetry:
+                        telemetry.record_block("Unknown", job_url, "JD Fetch Error", error_str[:100])
+                    return ""
+            finally:
+                if page:
+                    try:
+                        await page.close()
+                    except Exception:
+                        pass
+                if throttle and acquired:
+                    throttle.release(job_url)
+
+        if should_retry and attempt + 1 < attempts:
+            if throttle:
+                in_cd, _, _ = throttle.is_in_cooldown(job_url)
+                if in_cd:
+                    return ""
+            await asyncio.sleep(_retry_backoff_delay(attempt))
+
+    return ""
 
 
-MAX_CONCURRENT_PAGES = 10
+MAX_CONCURRENT_PAGES = 5
 
-async def discover_jobs_from_config(context, config, semaphore, blacklist_set=None, telemetry=None, target_page=1, skip_page_one=False, max_pages=1, detect_pages_only=False, throttle=None, nav_timeout_ms=None):
+async def discover_jobs_from_config(context, config, semaphore, blacklist_set=None, telemetry=None, target_page=1, skip_page_one=False, max_pages=1, detect_pages_only=False, throttle=None, nav_timeout_ms=None, max_retries: int = 1):
     site_name = config["site_name"]
     url = config.get("url") or config.get("search_url") or ""
     
@@ -1079,7 +1251,7 @@ async def discover_jobs_from_config(context, config, semaphore, blacklist_set=No
                 context, site_name, config, config, search_term, location, semaphore,
                 telemetry=telemetry, target_page=p_num, skip_page_one=False,
                 detect_pages_only=detect_pages_only, throttle=throttle,
-                nav_timeout_ms=nav_timeout_ms,
+                nav_timeout_ms=nav_timeout_ms, max_retries=max_retries,
             ))
             
     results = await asyncio.gather(*tasks, return_exceptions=True)
@@ -1095,17 +1267,18 @@ async def discover_jobs_from_config(context, config, semaphore, blacklist_set=No
             
     return all_discovered
 
-async def discover_jobs_from_company(context, company, semaphore, blacklist_set=None, telemetry=None, throttle=None, nav_timeout_ms=None):
+async def discover_jobs_from_company(context, company, semaphore, blacklist_set=None, telemetry=None, throttle=None, nav_timeout_ms=None, max_retries: int = 1):
     site_name = company["name"]
     jobs = await scrape_company(
         context, company, semaphore, blacklist_set=blacklist_set,
-        telemetry=telemetry, throttle=throttle, nav_timeout_ms=nav_timeout_ms
+        telemetry=telemetry, throttle=throttle, nav_timeout_ms=nav_timeout_ms,
+        max_retries=max_retries,
     )
     for job in jobs:
         job["site"] = site_name
     return jobs
 
-async def process_discovered_job(context, job, semaphore, processed_urls, blacklist_set=None, telemetry=None, dry_run=False, throttle=None, jd_timeout_sec=45.0):
+async def process_discovered_job(context, job, semaphore, processed_urls, blacklist_set=None, telemetry=None, dry_run=False, throttle=None, jd_timeout_sec=45.0, max_retries: int = 1):
     if not job["url"] or job["url"] in processed_urls:
         return None
         
@@ -1157,7 +1330,7 @@ async def process_discovered_job(context, job, semaphore, processed_urls, blackl
         jd_text = await fetch_job_description(
             context, job["url"], semaphore,
             blacklist_set=blacklist_set, telemetry=telemetry, throttle=throttle,
-            nav_timeout_ms=nav_ms, op_timeout_sec=jd_timeout_sec,
+            nav_timeout_ms=nav_ms, op_timeout_sec=jd_timeout_sec, max_retries=max_retries,
         )
         if not jd_text:
             return None
@@ -1209,7 +1382,7 @@ async def process_discovered_job(context, job, semaphore, processed_urls, blackl
     return job
 
 
-async def worker(context, queue, semaphore, processed_urls, results, blacklist_set=None, telemetry=None, dry_run=False, throttle=None, deadline=None):
+async def worker(context, queue, semaphore, processed_urls, results, blacklist_set=None, telemetry=None, dry_run=False, throttle=None, deadline=None, jd_timeout_sec=45.0, max_retries: int = 1):
     """A worker task that drains the job queue until empty or soft deadline expires."""
     while not queue.empty():
         job = await queue.get()
@@ -1218,7 +1391,8 @@ async def worker(context, queue, semaphore, processed_urls, results, blacklist_s
                 continue
             res = await process_discovered_job(
                 context, job, semaphore, processed_urls,
-                blacklist_set=blacklist_set, telemetry=telemetry, dry_run=dry_run, throttle=throttle
+                blacklist_set=blacklist_set, telemetry=telemetry, dry_run=dry_run, throttle=throttle,
+                jd_timeout_sec=jd_timeout_sec, max_retries=max_retries,
             )
             if res:
                 results.append(res)
@@ -1351,25 +1525,82 @@ async def main(args=None):
         active_direct_companies = active_direct_companies[:cli_args.max_companies]
         log(f"[*] Capped companies per --max-companies={cli_args.max_companies} ({len(active_ats_companies)} ATS, {len(active_direct_companies)} direct).")
     
+    concurrency = max(1, int(getattr(cli_args, "concurrency", MAX_CONCURRENT_PAGES) or MAX_CONCURRENT_PAGES))
+    ats_concurrency = max(1, int(getattr(cli_args, "ats_concurrency", 8) or 8))
+    max_retries = max(0, int(getattr(cli_args, "max_retries", 1) or 0))
+    nav_timeout_ms = int(max(15000, float(cli_args.nav_timeout) * 1000))
+    jd_timeout_sec = float(cli_args.jd_timeout)
+
+    semaphore = asyncio.Semaphore(concurrency)
+    processed_urls = set()
+    all_results = []
+
+    async def _process_jobs_batch(context, jobs_batch, label: str):
+        if not jobs_batch:
+            return []
+        telemetry.record_job_discovered(len(jobs_batch))
+        ordered = sorted(jobs_batch, key=lambda x: x.get("priority", 1))
+        job_queue = asyncio.Queue()
+        for job in ordered:
+            job_queue.put_nowait(job)
+
+        log(f"[*] [{label}] Processing {len(ordered)} jobs with {concurrency} workers...")
+        batch_results = []
+        worker_tasks = []
+        for _ in range(concurrency):
+            task = asyncio.create_task(worker(
+                context, job_queue, semaphore, processed_urls, batch_results,
+                blacklist_set=blacklist_set, telemetry=telemetry, dry_run=cli_args.dry_run,
+                throttle=throttle, deadline=deadline, jd_timeout_sec=jd_timeout_sec,
+                max_retries=max_retries,
+            ))
+            worker_tasks.append(task)
+
+        await job_queue.join()
+        for task in worker_tasks:
+            task.cancel()
+
+        all_results.extend(batch_results)
+        return batch_results
+
     all_discovered = []
-    
+
     # Phase 0: Fast ATS API Harvesting (No browser)
     if not cli_args.detect_pages_only and not cli_args.skip_page_one and cli_args.page == 1:
-        log("\n=== Phase 0: Discovering Jobs via ATS APIs (Fast Mode) ===")
+        log(f"\n=== Phase 0: Discovering Jobs via ATS APIs (Fast Mode, concurrency={ats_concurrency}) ===")
         if active_ats_companies:
-            async with aiohttp.ClientSession(headers={"User-Agent": "Mozilla/5.0"}) as session:
-                ats_tasks = []
-                for company in active_ats_companies:
-                    task = route_company(
-                        session,
-                        company["name"],
-                        company["ats_type"],
-                        company["ats_url"],
-                        throttle=throttle,
-                        max_pages=max(1, cli_args.max_pages),
-                    )
-                    ats_tasks.append(task)
-                    
+            active_profile = get_active_profile()
+
+            def _ats_should_fetch_detail(job: dict) -> bool:
+                u = (job.get("url") or "").strip()
+                if not u or u in processed_urls or is_non_job_url(u):
+                    return False
+                if is_duplicate(u, job.get("title"), job.get("company")):
+                    return False
+                if pre_filter_job_before_jd(job, active_profile):
+                    return False
+                return True
+
+            ats_sem = asyncio.Semaphore(ats_concurrency)
+            connector = aiohttp.TCPConnector(limit=ats_concurrency * 2, limit_per_host=3)
+
+            async def _run_ats_company(session, company):
+                if deadline is not None and time.monotonic() >= deadline:
+                    return []
+                return await route_company(
+                    session,
+                    company["name"],
+                    company["ats_type"],
+                    company["ats_url"],
+                    throttle=throttle,
+                    max_pages=max(1, cli_args.max_pages),
+                    should_fetch_detail=_ats_should_fetch_detail,
+                    global_semaphore=ats_sem,
+                    max_retries=max_retries,
+                )
+
+            async with aiohttp.ClientSession(headers={"User-Agent": "Mozilla/5.0"}, connector=connector) as session:
+                ats_tasks = [_run_ats_company(session, company) for company in active_ats_companies]
                 ats_results = await asyncio.gather(*ats_tasks, return_exceptions=True)
                 for company, result in zip(active_ats_companies, ats_results):
                     if isinstance(result, Exception):
@@ -1380,44 +1611,19 @@ async def main(args=None):
                             job["site"] = company["name"]
                             job["priority"] = 0
                             all_discovered.append(job)
-            log(f"[*] ATS API discovery complete. Found {len([j for j in all_discovered if j.get('priority') == 0])} jobs.")
+            log(f"[*] ATS API discovery complete. Found {len(all_discovered)} jobs.")
+
+    # Immediately score and commit ATS jobs that already have inline descriptions
+    ats_inline = [j for j in all_discovered if j.get("description")]
+    ats_needs_browser = [j for j in all_discovered if not j.get("description")]
+    if ats_inline and not cli_args.detect_pages_only:
+        await _process_jobs_batch(None, ats_inline, "Phase 0 Inline")
 
     need_browser = (
         cli_args.mode in ("full", "fast")
         or cli_args.detect_pages_only
-        or any(not j.get("description") for j in all_discovered)
+        or bool(ats_needs_browser)
     )
-
-    semaphore = asyncio.Semaphore(MAX_CONCURRENT_PAGES)
-    processed_urls = set()
-
-    async def _run_phase_2(context):
-        log("\n=== Phase 2: Fetching Descriptions and Filtering (Prioritized Queue) ===")
-        telemetry.record_job_discovered(len(all_discovered))
-        all_discovered.sort(key=lambda x: x.get("priority", 1))
-
-        job_queue = asyncio.Queue()
-        for job in all_discovered:
-            job_queue.put_nowait(job)
-
-        log(f"[*] Processing {len(all_discovered)} jobs with {MAX_CONCURRENT_PAGES} workers...")
-
-        results = []
-        worker_tasks = []
-        for _ in range(MAX_CONCURRENT_PAGES):
-            task = asyncio.create_task(worker(
-                context, job_queue, semaphore, processed_urls, results,
-                blacklist_set=blacklist_set, telemetry=telemetry, dry_run=cli_args.dry_run,
-                throttle=throttle, deadline=deadline
-            ))
-            worker_tasks.append(task)
-
-        await job_queue.join()
-
-        for task in worker_tasks:
-            task.cancel()
-
-        return results
 
     if need_browser:
         async with async_playwright() as p:
@@ -1425,58 +1631,46 @@ async def main(args=None):
             # Initialize with evasive stealth browser context
             context = await create_stealth_context(browser)
 
-            # 1. DISCOVERY PHASE (Tiered)
+            if ats_needs_browser and not cli_args.detect_pages_only:
+                if deadline is None or time.monotonic() < deadline:
+                    await _process_jobs_batch(context, ats_needs_browser, "Phase 0 Browser JDs")
+
+            # 1a. Job Boards
             if cli_args.mode in ("full", "fast") or cli_args.detect_pages_only:
                 if deadline is None or time.monotonic() < deadline:
                     log("\n=== Phase 1a: Discovering Jobs (Job Boards) ===")
-                    site_tasks = []
-                    for config in active_search_configs:
-                        task = discover_jobs_from_config(
-                            context, config, semaphore, blacklist_set,
+
+                    async def _run_board(cfg):
+                        if deadline is not None and time.monotonic() >= deadline:
+                            return []
+                        return await discover_jobs_from_config(
+                            context, cfg, semaphore, blacklist_set,
                             telemetry=telemetry,
                             target_page=cli_args.page,
                             skip_page_one=cli_args.skip_page_one,
                             max_pages=cli_args.max_pages,
                             detect_pages_only=cli_args.detect_pages_only,
-                            throttle=throttle
+                            throttle=throttle,
+                            nav_timeout_ms=nav_timeout_ms,
+                            max_retries=max_retries,
                         )
-                        site_tasks.append(task)
 
-                    site_results_raw = await asyncio.gather(*site_tasks, return_exceptions=True)
+                    site_results_raw = await asyncio.gather(
+                        *[_run_board(cfg) for cfg in active_search_configs],
+                        return_exceptions=True,
+                    )
 
+                    board_jobs = []
                     for i, res in enumerate(site_results_raw):
                         if isinstance(res, Exception):
                             log(f"[!] Phase 1a Site {i} failed: {res}")
                         else:
+                            board_jobs.extend(res)
                             all_discovered.extend(res)
 
-                    log(f"\n[*] Job Board discovery complete. Found {len(all_discovered)} potential jobs.")
-
-            if cli_args.mode == "full" and not cli_args.detect_pages_only and (not cli_args.skip_page_one or cli_args.page == 1):
-                if deadline is None or time.monotonic() < deadline:
-                    log("\n=== Phase 1b: Discovering Jobs (Company Careers) ===")
-                    company_tasks = []
-                    for company in active_direct_companies:
-                        task = discover_jobs_from_company(
-                            context, company, semaphore, blacklist_set,
-                            telemetry=telemetry, throttle=throttle
-                        )
-                        company_tasks.append(task)
-
-                    company_results_raw = await asyncio.gather(*company_tasks, return_exceptions=True)
-
-                    company_count = 0
-                    for i, res in enumerate(company_results_raw):
-                        if isinstance(res, Exception):
-                            log(f"[!] Phase 1b Company {i} failed: {res}")
-                            continue
-                        else:
-                            all_discovered.extend(res)
-                            company_count += len(res)
-
-                    log(f"[*] Company discovery complete. Found {company_count} potential jobs.")
-
-            log(f"\n[*] Total Discovery complete. Found {len(all_discovered)} potential jobs.")
+                    log(f"\n[*] Job Board discovery complete. Found {len(board_jobs)} potential jobs.")
+                    if not cli_args.detect_pages_only and board_jobs:
+                        await _process_jobs_batch(context, board_jobs, "Phase 1a Job Boards")
 
             if cli_args.detect_pages_only:
                 await browser.close()
@@ -1485,12 +1679,46 @@ async def main(args=None):
                 telemetry.save_json("logs/scour_summary_latest.json")
                 return
 
-            all_results = await _run_phase_2(context)
+            # 1b. Direct Company Careers (processed in bounded chunks so progress commits incrementally)
+            if cli_args.mode == "full" and (not cli_args.skip_page_one or cli_args.page == 1):
+                if deadline is None or time.monotonic() < deadline:
+                    log("\n=== Phase 1b: Discovering Jobs (Company Careers) ===")
+                    chunk_size = 50
+                    company_count = 0
+                    for start_idx in range(0, len(active_direct_companies), chunk_size):
+                        if deadline is not None and time.monotonic() >= deadline:
+                            log("[*] Soft time budget reached during Phase 1b. Stopping cleanly with prior batches committed.")
+                            break
+                        chunk = active_direct_companies[start_idx:start_idx + chunk_size]
+                        company_tasks = [
+                            discover_jobs_from_company(
+                                context, company, semaphore, blacklist_set,
+                                telemetry=telemetry, throttle=throttle,
+                                nav_timeout_ms=nav_timeout_ms, max_retries=max_retries,
+                            )
+                            for company in chunk
+                        ]
+                        company_results_raw = await asyncio.gather(*company_tasks, return_exceptions=True)
+
+                        chunk_jobs = []
+                        for i, res in enumerate(company_results_raw):
+                            if isinstance(res, Exception):
+                                log(f"[!] Phase 1b Company {start_idx + i} failed: {res}")
+                            else:
+                                chunk_jobs.extend(res)
+                                all_discovered.extend(res)
+                                company_count += len(res)
+
+                        if chunk_jobs:
+                            await _process_jobs_batch(context, chunk_jobs, f"Phase 1b Chunk {start_idx // chunk_size + 1}")
+
+                    log(f"[*] Company discovery complete. Found {company_count} potential jobs.")
+
+            log(f"\n[*] Total Discovery complete. Found {len(all_discovered)} potential jobs.")
             telemetry.record_job_processed(len(all_results))
             await browser.close()
     else:
         log("\n[*] Skipping browser launch (ats-only mode with inline descriptions).")
-        all_results = await _run_phase_2(None)
         telemetry.record_job_processed(len(all_results))
 
     # Attach throttle metrics to telemetry

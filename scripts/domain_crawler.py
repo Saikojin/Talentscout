@@ -31,6 +31,7 @@ from scripts.database import (
     get_all_search_configs,
     is_duplicate,
     sync_crawl_domains,
+    update_domain_cursor_progress,
 )
 from scripts.profile import get_active_profile
 from scripts.rate_limiter import DomainThrottle
@@ -137,6 +138,7 @@ async def _crawl_ats_host_domain(
     one_tab_sem = asyncio.Semaphore(1)
 
     t0 = time.monotonic()
+    last_cursor_save = t0
     discovered = 0
     passed = 0
     blocks_before = len(telemetry.blocks)
@@ -169,7 +171,12 @@ async def _crawl_ats_host_domain(
                 telemetry.record_block(cname, aurl, "ATS API Error", str(e)[:100])
                 jobs = []
 
+            hit_inner_deadline = False
             for job in jobs:
+                if deadline is not None and (processed_companies > 0 or discovered > 0) and time.monotonic() >= deadline:
+                    checkpointed = True
+                    hit_inner_deadline = True
+                    break
                 job["site"] = cname
                 job["priority"] = 0
                 discovered += 1
@@ -189,8 +196,15 @@ async def _crawl_ats_host_domain(
                     if not (res.get("filter_results") or {}).get("is_disqualified"):
                         passed += 1
 
+            if hit_inner_deadline:
+                break
+
             last_done_id = cid
             processed_companies += 1
+            now_mono = time.monotonic()
+            if not dry_run and (processed_companies % 10 == 0 or (now_mono - last_cursor_save) >= 30.0):
+                update_domain_cursor_progress(domain_row["domain_key"], {"last_company_id": last_done_id})
+                last_cursor_save = now_mono
 
     elapsed = time.monotonic() - t0
     block_delta = len(telemetry.blocks) - blocks_before
@@ -300,7 +314,13 @@ async def _crawl_job_board_domain(
                 break
 
             # Process and commit this page's jobs immediately so progress is durable
-            for job in jobs:
+            hit_inner_deadline = False
+            for job_idx, job in enumerate(jobs):
+                if deadline is not None and (pages_crawled > 1 or job_idx > 0) and time.monotonic() >= deadline:
+                    checkpointed = True
+                    next_cursor = {"step_index": step_idx, "next_page": page_num}
+                    hit_inner_deadline = True
+                    break
                 job["site"] = site_name
                 discovered += 1
                 res = await process_discovered_job(
@@ -319,6 +339,15 @@ async def _crawl_job_board_domain(
                     if not (res.get("filter_results") or {}).get("is_disqualified"):
                         passed += 1
 
+            if hit_inner_deadline:
+                break
+
+            if not dry_run:
+                update_domain_cursor_progress(
+                    domain_row["domain_key"],
+                    {"step_index": step_idx, "next_page": page_num + 1},
+                )
+
             # Smart early stop for pagination: 0 cards on this page OR reached detected page_count
             if not jobs:
                 # If the page itself hit a hard block (403/Cloudflare/DNS) on page 1, check whether domain is dead
@@ -328,12 +357,28 @@ async def _crawl_job_board_domain(
                     for b in new_blocks
                 ):
                     blocked_reason = f"{new_blocks[-1].get('block_type')}: {new_blocks[-1].get('details', '')}"
+                if not dry_run and not blocked_reason:
+                    update_domain_cursor_progress(
+                        domain_row["domain_key"],
+                        {"step_index": step_idx + 1, "next_page": 1},
+                    )
                 break
 
             detected_info = telemetry.page_counts.get(site_name) or {}
             detected_pages = detected_info.get("page_count")
             if isinstance(detected_pages, int) and detected_pages > 0 and page_num >= detected_pages:
+                if not dry_run:
+                    update_domain_cursor_progress(
+                        domain_row["domain_key"],
+                        {"step_index": step_idx + 1, "next_page": 1},
+                    )
                 break
+        else:
+            if not dry_run and not checkpointed and not blocked_reason:
+                update_domain_cursor_progress(
+                    domain_row["domain_key"],
+                    {"step_index": step_idx + 1, "next_page": 1},
+                )
 
         if checkpointed or blocked_reason:
             break
@@ -441,7 +486,12 @@ async def _crawl_direct_company_domain(
             blocked_reason = f"Rate limited: {reason}"
             break
 
+        hit_inner_deadline = False
         for job in jobs:
+            if deadline is not None and (processed_companies > 0 or discovered > 0) and time.monotonic() >= deadline:
+                checkpointed = True
+                hit_inner_deadline = True
+                break
             job["site"] = comp.get("name", target_dom)
             discovered += 1
             res = await process_discovered_job(
@@ -460,8 +510,13 @@ async def _crawl_direct_company_domain(
                 if not (res.get("filter_results") or {}).get("is_disqualified"):
                     passed += 1
 
+        if hit_inner_deadline:
+            break
+
         last_done_id = int(comp.get("id") or 0)
         processed_companies += 1
+        if not dry_run:
+            update_domain_cursor_progress(domain_row["domain_key"], {"last_company_id": last_done_id})
 
     elapsed = time.monotonic() - t0
     block_delta = len(telemetry.blocks) - blocks_before
@@ -761,8 +816,8 @@ def _peek_next_domain_for_dry_run(allowed_kinds: List[str], target_domain: Optio
                 WHERE source_kind IN ({placeholders})
                   AND (status = 'in_progress' OR next_eligible_at IS NULL OR next_eligible_at <= ?)
                 ORDER BY CASE WHEN status = 'in_progress' THEN 0 ELSE 1 END ASC,
+                         COALESCE(total_completions, 0) ASC,
                          priority_tier ASC,
-                         CASE WHEN last_completed_at IS NULL THEN 0 ELSE 1 END ASC,
                          COALESCE(last_completed_at, '') ASC,
                          domain_key ASC
             """, list(allowed_kinds) + [now_iso])

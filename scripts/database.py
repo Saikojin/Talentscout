@@ -1227,15 +1227,15 @@ def claim_next_domain(allowed_kinds=None, target_domain=None, now_utc=None):
             """, kind_params)
             row = cursor.fetchone()
 
-            # 2. Otherwise pick the highest-priority due domain (oldest/never-crawled first)
+            # 2. Otherwise pick the highest-priority due domain in the current sweep cycle
             if row is None:
                 cursor.execute(f"""
                     SELECT * FROM crawl_domains
                     WHERE status != 'in_progress'
                       AND (next_eligible_at IS NULL OR next_eligible_at <= ?)
                     {kind_clause}
-                    ORDER BY priority_tier ASC,
-                             CASE WHEN last_completed_at IS NULL THEN 0 ELSE 1 END ASC,
+                    ORDER BY COALESCE(total_completions, 0) ASC,
+                             priority_tier ASC,
                              COALESCE(last_completed_at, '') ASC,
                              domain_key ASC
                     LIMIT 1
@@ -1263,6 +1263,36 @@ def claim_next_domain(allowed_kinds=None, target_domain=None, now_utc=None):
     except sqlite3.Error as e:
         print(f"Error claiming next domain: {e}")
         return None
+    finally:
+        conn.close()
+
+
+def update_domain_cursor_progress(domain_key, cursor_dict):
+    """
+    Atomically persist mid-domain `cursor_json` for an `in_progress` domain without
+    inserting a `crawl_runs` row, so progress survives runner timeouts or crashes.
+    """
+    import json
+
+    conn = create_connection()
+    if conn is None:
+        return False
+
+    try:
+        cursor = conn.cursor()
+        cursor.execute(
+            """
+            UPDATE crawl_domains
+            SET cursor_json = ?
+            WHERE domain_key = ?
+            """,
+            (json.dumps(cursor_dict or {}), domain_key),
+        )
+        conn.commit()
+        return cursor.rowcount > 0
+    except sqlite3.Error as e:
+        print(f"Error updating cursor progress for {domain_key}: {e}")
+        return False
     finally:
         conn.close()
 
@@ -1381,10 +1411,11 @@ def complete_domain(domain_key, duration_sec=0.0, discovered_count=0, passed_cou
         conn.close()
 
 
-def defer_domain_with_backoff(domain_key, reason, duration_sec=0.0, block_count=1, run_id="local", base_hours=6.0, max_hours=168.0):
+def defer_domain_with_backoff(domain_key, reason, duration_sec=0.0, block_count=1, run_id="local", base_hours=6.0, max_hours=168.0, preserve_cursor=True):
     """
     Place a failing/blocked domain into exponential cooldown (`base_hours * 2^(failures-1)`,
     capped at `max_hours`) and record the failure reason for immediate problem-domain visibility.
+    Preserves `cursor_json` by default so mid-domain progress is not lost across cooldowns.
     """
     now_iso = _utc_now_iso()
     conn = create_connection()
@@ -1405,17 +1436,29 @@ def defer_domain_with_backoff(domain_key, reason, duration_sec=0.0, block_count=
         backoff_hours = min(float(base_hours) * (2 ** (failures - 1)), float(max_hours))
         next_iso = _utc_offset_iso(backoff_hours)
 
-        cursor.execute("""
-            UPDATE crawl_domains
-            SET status = 'cooldown',
-                cursor_json = NULL,
-                next_eligible_at = ?,
-                last_duration_sec = ?,
-                last_block_count = ?,
-                last_error = ?,
-                consecutive_failures = ?
-            WHERE domain_key = ?
-        """, (next_iso, float(duration_sec), int(block_count), str(reason)[:500], failures, domain_key))
+        if preserve_cursor:
+            cursor.execute("""
+                UPDATE crawl_domains
+                SET status = 'cooldown',
+                    next_eligible_at = ?,
+                    last_duration_sec = ?,
+                    last_block_count = ?,
+                    last_error = ?,
+                    consecutive_failures = ?
+                WHERE domain_key = ?
+            """, (next_iso, float(duration_sec), int(block_count), str(reason)[:500], failures, domain_key))
+        else:
+            cursor.execute("""
+                UPDATE crawl_domains
+                SET status = 'cooldown',
+                    cursor_json = NULL,
+                    next_eligible_at = ?,
+                    last_duration_sec = ?,
+                    last_block_count = ?,
+                    last_error = ?,
+                    consecutive_failures = ?
+                WHERE domain_key = ?
+            """, (next_iso, float(duration_sec), int(block_count), str(reason)[:500], failures, domain_key))
         cursor.execute("""
             INSERT INTO crawl_runs (
                 run_id, domain_key, source_kind, started_at, finished_at, duration_sec,
@@ -1514,6 +1557,135 @@ def get_24h_coverage_summary(hours=24):
         return summary
     finally:
         conn.close()
+
+
+def get_crawl_queue_status():
+    """
+    Return per-source_kind counts (`pending`, `in_progress`, `completed`, `cooldown`, `total`)
+    and currently `in_progress` domains with parsed cursors.
+    """
+    import json
+
+    status = {"by_kind": {}, "in_progress": []}
+    conn = create_connection()
+    if conn is None:
+        return status
+
+    try:
+        conn.row_factory = sqlite3.Row
+        cursor = conn.cursor()
+
+        cursor.execute("""
+            SELECT source_kind, status, COUNT(*) AS cnt
+            FROM crawl_domains
+            GROUP BY source_kind, status
+        """)
+        for r in cursor.fetchall():
+            sk = r["source_kind"]
+            bucket = status["by_kind"].setdefault(
+                sk, {"total": 0, "pending": 0, "in_progress": 0, "completed": 0, "cooldown": 0}
+            )
+            bucket["total"] += r["cnt"]
+            bucket[r["status"]] = bucket.get(r["status"], 0) + r["cnt"]
+
+        cursor.execute("""
+            SELECT domain_key, display_name, source_kind, cursor_json, last_started_at
+            FROM crawl_domains
+            WHERE status = 'in_progress'
+            ORDER BY priority_tier ASC, last_started_at ASC, domain_key ASC
+        """)
+        for r in cursor.fetchall():
+            try:
+                parsed_cursor = json.loads(r["cursor_json"]) if r["cursor_json"] else {}
+            except Exception:
+                parsed_cursor = {}
+            status["in_progress"].append({
+                "domain_key": r["domain_key"],
+                "display_name": r["display_name"],
+                "source_kind": r["source_kind"],
+                "cursor": parsed_cursor,
+                "last_started_at": r["last_started_at"],
+            })
+        return status
+    except sqlite3.Error as e:
+        print(f"Error fetching crawl queue status: {e}")
+        return status
+    finally:
+        conn.close()
+
+
+def merge_jobs_from_db(source_db_path, target_db_path=None):
+    """
+    Idempotently copy newly discovered rows from `source_db_path`'s `jobs` table into
+    `target_db_path` (default `DB_PATH`), deduplicating via `_job_exists_on_cursor`
+    without modifying `crawl_domains`, `crawl_runs`, or `profile_deliveries`.
+    """
+    stats = {"checked": 0, "merged": 0, "skipped": 0}
+    if not source_db_path or not os.path.exists(source_db_path):
+        return stats
+
+    tgt_path = target_db_path or DB_PATH
+    src_conn = None
+    tgt_conn = None
+    try:
+        src_conn = sqlite3.connect(source_db_path, timeout=10)
+        src_conn.row_factory = sqlite3.Row
+        src_cur = src_conn.cursor()
+
+        tgt_conn = sqlite3.connect(tgt_path, timeout=10)
+        tgt_cur = tgt_conn.cursor()
+
+        src_cur.execute("""
+            SELECT title, company, url, site_source, status, date_added, score,
+                   missing_skills, matched_skills, score_profile_id, location, country, description
+            FROM jobs
+            ORDER BY id ASC
+        """)
+        rows = src_cur.fetchall()
+        for row in rows:
+            stats["checked"] += 1
+            raw_url = (row["url"] or "").strip()
+            clean_url = canonicalize_job_url(raw_url) or raw_url
+            if not clean_url or _job_exists_on_cursor(tgt_cur, clean_url, title=row["title"], company=row["company"]):
+                stats["skipped"] += 1
+                continue
+
+            tgt_cur.execute("""
+                INSERT OR IGNORE INTO jobs (
+                    title, company, url, site_source, status, date_added, score,
+                    missing_skills, matched_skills, score_profile_id, location, country, description
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """, (
+                row["title"],
+                row["company"],
+                clean_url,
+                row["site_source"],
+                row["status"] or "new",
+                row["date_added"] or datetime.datetime.now().isoformat(),
+                row["score"],
+                row["missing_skills"],
+                row["matched_skills"],
+                row["score_profile_id"],
+                row["location"],
+                row["country"],
+                row["description"],
+            ))
+            if tgt_cur.rowcount > 0:
+                stats["merged"] += 1
+            else:
+                stats["skipped"] += 1
+
+        tgt_conn.commit()
+        return stats
+    except sqlite3.Error as e:
+        print(f"Error merging jobs from {source_db_path}: {e}")
+        return stats
+    finally:
+        if src_conn is not None:
+            src_conn.close()
+        if tgt_conn is not None:
+            tgt_conn.close()
 
 
 

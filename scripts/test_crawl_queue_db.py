@@ -107,6 +107,57 @@ class TestCrawlQueueDB(unittest.TestCase):
         d2 = db_mod.claim_next_domain(allowed_kinds=["ats_host", "job_board", "direct_company"])
         self.assertEqual(d2["domain_key"], "direct:careers.widget.example")
 
+    def test_sweep_fairness_after_24h_and_cursor_preservation_and_merge(self):
+        db_mod.sync_crawl_domains(blacklist_set={"dead.example"})
+
+        # Complete Tier 0 (ats:greenhouse) and advance time > 24h so its refresh window expires
+        d0 = db_mod.claim_next_domain()
+        self.assertEqual(d0["domain_key"], "ats:greenhouse")
+        db_mod.complete_domain("ats:greenhouse", duration_sec=5.0, discovered_count=3, passed_count=1, run_id="r1", refresh_hours=12)
+
+        # Even 48h later, Tier 0 (total_completions=1) MUST NOT preempt unvisited Tier 1/2 (total_completions=0)
+        future_iso = db_mod._utc_offset_iso(48)
+        d_next = db_mod.claim_next_domain(now_utc=future_iso)
+        self.assertEqual(d_next["domain_key"], "board:builtin.com")
+
+        # Update mid-domain cursor progress and defer with backoff -> cursor must be preserved!
+        self.assertTrue(db_mod.update_domain_cursor_progress("board:builtin.com", {"step_index": 2, "next_page": 4}))
+        q_status = db_mod.get_crawl_queue_status()
+        self.assertEqual(q_status["by_kind"]["job_board"]["in_progress"], 1)
+        self.assertEqual(q_status["in_progress"][0]["cursor"], {"step_index": 2, "next_page": 4})
+
+        db_mod.defer_domain_with_backoff("board:builtin.com", "HTTP 429", duration_sec=4.0, block_count=1, run_id="r2")
+        # After cooldown expires, claiming board:builtin.com must still have its saved cursor
+        d_resumed = db_mod.claim_next_domain(target_domain="board:builtin.com")
+        self.assertEqual(d_resumed["cursor"], {"step_index": 2, "next_page": 4})
+
+        # Test merge_jobs_from_db copies new jobs without clobbering crawl_domains
+        import sqlite3
+        src_db = os.path.join(self._tmp_dir.name, "full_run.db")
+        orig_db = db_mod.DB_PATH
+        try:
+            db_mod.DB_PATH = src_db
+            db_mod.init_db()
+            db_mod.add_job("Staff SDET", "Acme", "https://acme.example/jobs/999?utm_source=ci", "FullRun", score=88)
+        finally:
+            db_mod.DB_PATH = orig_db
+
+        db_mod.add_job("Existing QA", "Beta", "https://beta.example/jobs/1", "Inc", score=75)
+        merge_stats = db_mod.merge_jobs_from_db(src_db)
+        self.assertEqual(merge_stats["checked"], 1)
+        self.assertEqual(merge_stats["merged"], 1)
+
+        # Idempotent second merge skips the already-merged job
+        merge_again = db_mod.merge_jobs_from_db(src_db)
+        self.assertEqual(merge_again["merged"], 0)
+        self.assertEqual(merge_again["skipped"], 1)
+
+        # Verify crawl_domains state on target DB remained intact
+        conn = db_mod.create_connection()
+        comp_cnt = conn.execute("SELECT total_completions FROM crawl_domains WHERE domain_key = 'ats:greenhouse'").fetchone()[0]
+        conn.close()
+        self.assertEqual(comp_cnt, 1)
+
 
 if __name__ == "__main__":
     unittest.main()

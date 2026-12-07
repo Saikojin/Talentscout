@@ -90,5 +90,45 @@ class TestScourStealthThrottle(unittest.TestCase):
 
         asyncio.run(run_test())
 
+    def test_scrape_site_retries_transient_timeout_and_closes_page(self):
+        async def run_test():
+            mock_context = MagicMock()
+            mock_page = AsyncMock()
+            mock_context.new_page = AsyncMock(return_value=mock_page)
+
+            mock_response = MagicMock()
+            mock_response.status = 200
+            mock_page.url = "https://testsite.com/search?q=QA"
+            mock_page.goto = AsyncMock(side_effect=[Exception("Page.goto: Timeout 30000ms exceeded."), mock_response])
+            mock_page.title = AsyncMock(return_value="TestSite Jobs")
+            mock_page.evaluate = AsyncMock(return_value="Showing 10 jobs")
+            mock_page.wait_for_selector = AsyncMock()
+            mock_locator = MagicMock()
+            mock_locator.all = AsyncMock(return_value=[])
+            mock_page.locator = MagicMock(return_value=mock_locator)
+            mock_page.close = AsyncMock()
+
+            config = {
+                "site_name": "TestSite",
+                "search_url": "https://testsite.com/search?q={search_term}",
+                "job_card_selector": ".card",
+            }
+
+            with patch("scripts.auto_scour.find_fallback_cards", new=AsyncMock(return_value=(None, []))), \
+                 patch("scripts.auto_scour._retry_backoff_delay", return_value=0.01):
+                jobs = await scrape_site(
+                    mock_context, "TestSite", config, config, "QA", "Seattle",
+                    self.semaphore, telemetry=self.telemetry, throttle=self.throttle, max_retries=1,
+                )
+
+            self.assertEqual(jobs, [])
+            self.assertEqual(mock_page.goto.await_count, 2)
+            # Page must be closed on both attempts (even the failed one)
+            self.assertEqual(mock_page.close.await_count, 2)
+            # Final attempt succeeded -> consecutive failures reset to 0
+            self.assertNotIn("testsite.com", self.throttle.get_metrics()["consecutive_failures"])
+
+        asyncio.run(run_test())
+
 if __name__ == "__main__":
     unittest.main()
