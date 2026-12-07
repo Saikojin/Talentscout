@@ -74,7 +74,7 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: job_tracker.db
-          key: talentscout-db-digest-${{ github.run_id }}
+          key: talentscout-db-digest-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: |
             talentscout-db-
 
@@ -130,7 +130,7 @@ jobs:
         uses: actions/cache/save@v4
         with:
           path: job_tracker.db
-          key: talentscout-db-${{ github.run_id }}
+          key: talentscout-db-${{ github.run_id }}-${{ github.run_attempt }}
 
       - name: Write daily digest run summary (privacy-safe)
         if: always()
@@ -140,7 +140,7 @@ jobs:
             echo "## TalentScout Daily Email Digest Summary"
             echo "- **Run ID:** \`daily-${GITHUB_RUN_ID}\`"
             echo "- **Trigger:** \`${GITHUB_EVENT_NAME}\`"
-            echo "- **Cache Restored:** \`${{ steps.restore-db.outputs.cache-hit || 'false' }}\`"
+            echo "- **Cache Matched Key:** \`${{ steps.restore-db.outputs.cache-matched-key || 'none' }}\`"
             echo "- **Coverage Window:** \`${{ inputs.coverage_hours || '24' }}h\`"
             echo "- **Dry Run:** \`${{ inputs.dry_run || 'false' }}\`"
           } >> "$GITHUB_STEP_SUMMARY"

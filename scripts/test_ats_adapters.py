@@ -152,6 +152,37 @@ class TestATSAdapters(unittest.TestCase):
         self.assertEqual(jobs, [])
         self.assertEqual(session.post_calls, [])
 
+    def test_route_company_retries_transient_timeout_with_throttle(self):
+        throttle = DomainThrottle({
+            "acme.wd5.myworkdayjobs.com": {"max_concurrency": 1, "min_delay": 0.0, "max_delay": 0.0, "cooldown": 60}
+        })
+        calls = 0
+
+        async def flaky_fetch(session, company_name, ats_url, **kwargs):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                raise asyncio.TimeoutError("simulated timeout")
+            return [{"title": "QA Engineer", "company": company_name, "url": "https://acme.wd5.myworkdayjobs.com/job/1"}]
+
+        session = _FakeSession()
+        sem = asyncio.Semaphore(2)
+        with unittest.mock.patch.object(workday, "fetch_jobs", side_effect=flaky_fetch), \
+             unittest.mock.patch("scripts.ats_adapters.index.asyncio.sleep", return_value=None):
+            jobs = asyncio.run(ats_index.route_company(
+                session,
+                "Acme",
+                "workday",
+                "https://acme.wd5.myworkdayjobs.com/Careers",
+                throttle=throttle,
+                global_semaphore=sem,
+                max_retries=1,
+            ))
+
+        self.assertEqual(calls, 2)
+        self.assertEqual(len(jobs), 1)
+        self.assertNotIn("acme.wd5.myworkdayjobs.com", throttle.get_metrics()["consecutive_failures"])
+
 
 if __name__ == "__main__":
     unittest.main()

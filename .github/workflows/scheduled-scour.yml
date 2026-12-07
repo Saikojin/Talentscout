@@ -94,13 +94,15 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: job_tracker.db
-          key: talentscout-db-${{ github.run_id }}
+          key: talentscout-db-restore-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: |
             talentscout-db-
 
       - name: Bootstrap SQLite, sync full company universe & profiles
         run: |
           python scripts/ci_bootstrap.py
+          echo "[*] Queue status before slice:"
+          python scripts/ci_bootstrap.py --queue-status
 
       - name: Run incremental single-domain thorough crawl
         shell: bash
@@ -157,7 +159,13 @@ jobs:
         uses: actions/cache/save@v4
         with:
           path: job_tracker.db
-          key: talentscout-db-${{ github.run_id }}
+          key: talentscout-db-${{ github.run_id }}-${{ github.run_attempt }}
+
+      - name: Log queue status after slice
+        if: always()
+        run: |
+          echo "[*] Queue status after slice:"
+          python scripts/ci_bootstrap.py --queue-status
 
       - name: Upload non-PII per-domain crawl telemetry artifact
         if: always()
@@ -179,7 +187,7 @@ jobs:
           print(f"- **Run ID:** `{os.environ.get('GITHUB_RUN_ID', 'local')}`")
           print(f"- **Trigger:** `{os.environ.get('GITHUB_EVENT_NAME', 'unknown')}`")
           print("- **Mode:** `${{ inputs.mode || 'full' }}` (Pages 1-${{ inputs.max_pages || '5' }})")
-          print("- **Cache Restored:** `${{ steps.restore-db.outputs.cache-hit || 'false' }}`")
+          print("- **Cache Matched Key:** `${{ steps.restore-db.outputs.cache-matched-key || 'none' }}`")
           print("- **Dry Run:** `${{ inputs.dry_run || 'false' }}`")
 
           path = "logs/scour_summary_latest.json"

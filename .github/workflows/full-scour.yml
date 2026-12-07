@@ -1,0 +1,261 @@
+name: TalentScout Full Auto-Scour
+
+# Runs a full end-to-end auto_scour pass (Phase 0 ATS APIs + Phase 1a Job Boards
+# + Phase 1b Direct Company Careers) with bounded concurrency, adaptive per-domain
+# backoff, and non-clobbering SQLite job merging so concurrent incremental domain
+# queue progress and daily email delivery records are never overwritten.
+#
+# Triggered manually via workflow_dispatch or weekly on Sunday at 06:15 UTC.
+on:
+  schedule:
+    - cron: "15 6 * * 0"
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "Crawler scope mode (full = ATS + Job Boards + Direct Companies)"
+        required: true
+        default: "full"
+        type: choice
+        options:
+          - full
+          - fast
+          - ats-only
+      max_pages:
+        description: "Max pages per query / paginated ATS adapter (default: 3)"
+        required: false
+        default: "3"
+        type: string
+      time_budget:
+        description: "Soft time budget in minutes (default: 300; 0 = unlimited)"
+        required: false
+        default: "300"
+        type: string
+      concurrency:
+        description: "Browser tab/worker concurrency (default: 4)"
+        required: false
+        default: "4"
+        type: string
+      ats_concurrency:
+        description: "Global concurrency cap for Phase 0 ATS APIs (default: 8)"
+        required: false
+        default: "8"
+        type: string
+      max_companies:
+        description: "Optional cap on companies per phase (0 = unlimited)"
+        required: false
+        default: "0"
+        type: string
+      send_digest:
+        description: "Package & send email digest immediately after full run"
+        required: false
+        default: false
+        type: boolean
+      dry_run:
+        description: "Dry run (do not mutate SQLite DB or save cache)"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: talentscout-full-scour
+  cancel-in-progress: false
+
+jobs:
+  full-auto-scour:
+    name: Full Auto-Scour Run
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+
+    env:
+      PYTHONUNBUFFERED: "1"
+      SMTP_HOST: ${{ secrets.SMTP_HOST }}
+      SMTP_PORT: ${{ secrets.SMTP_PORT }}
+      SMTP_USER: ${{ secrets.SMTP_USER }}
+      SMTP_PASS: ${{ secrets.SMTP_PASS }}
+      SMTP_FROM: ${{ secrets.SMTP_FROM }}
+      SMTP_SECURITY: ${{ secrets.SMTP_SECURITY }}
+      RECIPIENT_EMAIL: ${{ secrets.RECIPIENT_EMAIL }}
+      DELIVERY_MIN_SCORE: ${{ secrets.DELIVERY_MIN_SCORE }}
+      DELIVERY_MAX_JOBS: ${{ secrets.DELIVERY_MAX_JOBS }}
+      TALENTSCOUT_PROFILES_JSON: ${{ secrets.TALENTSCOUT_PROFILES_JSON }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+
+      - name: Install Python dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Install Playwright Chromium
+        if: ${{ inputs.mode != 'ats-only' }}
+        run: |
+          playwright install chromium --with-deps
+
+      - name: Restore latest SQLite state from GitHub Actions Cache
+        id: restore-db
+        uses: actions/cache/restore@v4
+        with:
+          path: job_tracker.db
+          key: talentscout-db-restore-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            talentscout-db-
+
+      - name: Bootstrap SQLite, sync full company universe & profiles
+        run: |
+          python scripts/ci_bootstrap.py
+
+      - name: Run full auto_scour pass
+        shell: bash
+        run: |
+          MODE="${{ inputs.mode }}"
+          MODE="${MODE:-full}"
+          MAX_PAGES="${{ inputs.max_pages }}"
+          MAX_PAGES="${MAX_PAGES:-3}"
+          BUDGET="${{ inputs.time_budget }}"
+          BUDGET="${BUDGET:-300}"
+          CONCURRENCY="${{ inputs.concurrency }}"
+          CONCURRENCY="${CONCURRENCY:-4}"
+          ATS_CONCURRENCY="${{ inputs.ats_concurrency }}"
+          ATS_CONCURRENCY="${ATS_CONCURRENCY:-8}"
+          MAX_COMPANIES="${{ inputs.max_companies }}"
+          MAX_COMPANIES="${MAX_COMPANIES:-0}"
+          DRY_RUN="${{ inputs.dry_run }}"
+          DRY_RUN="${DRY_RUN:-false}"
+
+          PROFILE_IDS=$(python scripts/ci_bootstrap.py --list-profile-ids)
+          PRIMARY_PID=$(echo "${PROFILE_IDS}" | awk '{print $1}')
+          echo "[*] Running full auto_scour under primary profile ID: ${PRIMARY_PID} (mode=${MODE}, max_pages=${MAX_PAGES}, budget=${BUDGET}m, concurrency=${CONCURRENCY}, ats_concurrency=${ATS_CONCURRENCY})"
+
+          ARGS=(
+            --profile "${PRIMARY_PID}"
+            --mode "${MODE}"
+            --max-pages "${MAX_PAGES}"
+            --time-budget "${BUDGET}"
+            --concurrency "${CONCURRENCY}"
+            --ats-concurrency "${ATS_CONCURRENCY}"
+            --nav-timeout 60
+            --jd-timeout 45
+          )
+          if [ "${MAX_COMPANIES}" != "0" ] && [ -n "${MAX_COMPANIES}" ]; then
+            ARGS+=(--max-companies "${MAX_COMPANIES}")
+          fi
+          if [ "${DRY_RUN}" = "true" ]; then
+            ARGS+=(--dry-run)
+          fi
+
+          python scripts/auto_scour.py "${ARGS[@]}"
+
+      - name: Checkpoint SQLite WAL after full run
+        if: always()
+        run: |
+          python -c "import os, sqlite3
+          if os.path.exists('job_tracker.db'):
+              conn = sqlite3.connect('job_tracker.db')
+              conn.execute('PRAGMA wal_checkpoint(TRUNCATE)')
+              conn.close()
+              print('[*] SQLite WAL checkpoint complete.')"
+
+      - name: Stage full-run DB for non-clobbering merge
+        if: ${{ always() && inputs.dry_run != true }}
+        shell: bash
+        run: |
+          if [ -f job_tracker.db ]; then
+            mv job_tracker.db job_tracker.full_run.db
+            echo "[*] Staged job_tracker.full_run.db for non-clobbering merge."
+          fi
+
+      - name: Re-restore latest SQLite state to preserve concurrent queue/digest updates
+        if: ${{ always() && inputs.dry_run != true }}
+        id: recheck-db
+        uses: actions/cache/restore@v4
+        with:
+          path: job_tracker.db
+          key: talentscout-db-recheck-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            talentscout-db-
+
+      - name: Merge full-run jobs into latest SQLite state
+        if: ${{ always() && inputs.dry_run != true }}
+        shell: bash
+        run: |
+          if [ -f job_tracker.db ] && [ -f job_tracker.full_run.db ]; then
+            echo "[*] Merging newly discovered jobs into latest cached DB..."
+            python scripts/ci_bootstrap.py --merge-jobs-from job_tracker.full_run.db
+            rm -f job_tracker.full_run.db
+          elif [ -f job_tracker.full_run.db ]; then
+            mv job_tracker.full_run.db job_tracker.db
+            echo "[*] No newer cache found; promoted job_tracker.full_run.db to job_tracker.db."
+          fi
+
+      - name: Package & send digest if requested
+        if: ${{ success() && inputs.dry_run != true && inputs.send_digest == true }}
+        shell: bash
+        run: |
+          python scripts/package_and_email.py --run-id "full-${GITHUB_RUN_ID}" --out-dir "logs/packages"
+
+      - name: Checkpoint SQLite WAL before cache save
+        if: ${{ always() && inputs.dry_run != true }}
+        run: |
+          python -c "import os, sqlite3
+          if os.path.exists('job_tracker.db'):
+              conn = sqlite3.connect('job_tracker.db')
+              conn.execute('PRAGMA wal_checkpoint(TRUNCATE)')
+              conn.close()
+              print('[*] Final SQLite WAL checkpoint complete.')"
+
+      - name: Save merged SQLite state to GitHub Actions Cache
+        if: ${{ always() && inputs.dry_run != true }}
+        uses: actions/cache/save@v4
+        with:
+          path: job_tracker.db
+          key: talentscout-db-${{ github.run_id }}-${{ github.run_attempt }}
+
+      - name: Upload non-PII full-run scour telemetry artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: full-scour-telemetry-${{ github.run_id }}
+          path: logs/scour_summary_latest.json
+          if-no-files-found: ignore
+          retention-days: 7
+
+      - name: Write full auto-scour summary (privacy-safe)
+        if: always()
+        shell: bash
+        run: |
+          python - <<'PY' >> "$GITHUB_STEP_SUMMARY"
+          import json, os
+
+          print("## TalentScout Full Auto-Scour Summary")
+          print(f"- **Run ID:** `{os.environ.get('GITHUB_RUN_ID', 'local')}`")
+          print(f"- **Trigger:** `{os.environ.get('GITHUB_EVENT_NAME', 'unknown')}`")
+          print("- **Mode:** `${{ inputs.mode || 'full' }}` (Max Pages: `${{ inputs.max_pages || '3' }}`, Concurrency: `${{ inputs.concurrency || '4' }}`, ATS Concurrency: `${{ inputs.ats_concurrency || '8' }}`)")
+          print("- **Cache Matched Key:** `${{ steps.restore-db.outputs.cache-matched-key || 'none' }}`")
+          print("- **Recheck Cache Key:** `${{ steps.recheck-db.outputs.cache-matched-key || 'none' }}`")
+          print("- **Dry Run:** `${{ inputs.dry_run || 'false' }}`")
+
+          path = "logs/scour_summary_latest.json"
+          if os.path.exists(path):
+              data = json.load(open(path, encoding="utf-8"))
+              print(f"- **Discovered:** {data.get('jobs_discovered', 0)}")
+              print(f"- **Processed:** {data.get('jobs_processed', 0)}")
+              print(f"- **Passed Filter:** {data.get('jobs_passed', 0)}")
+              print(f"- **Rejected:** {data.get('jobs_rejected', 0)}")
+              print(f"- **Blocks:** {len(data.get('blocks') or [])}")
+              tm = data.get("throttle_metrics") or {}
+              cooldowns = tm.get("active_cooldowns") or {}
+              multipliers = tm.get("backoff_multipliers") or {}
+              print(f"- **Active Throttle Cooldowns:** {len(cooldowns)}")
+              print(f"- **Domains with Backoff Multiplier > 1:** {len(multipliers)}")
+          PY
