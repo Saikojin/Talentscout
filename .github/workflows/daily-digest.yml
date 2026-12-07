@@ -8,7 +8,7 @@ name: TalentScout Daily Email Digest
 # Scheduled once daily at 05:00 AM PST (06:00 AM PDT) -> 13:00 UTC.
 on:
   schedule:
-    - cron: "0 13 * * *"
+    - cron: "0 7 * * *"
   workflow_dispatch:
     inputs:
       coverage_hours:
