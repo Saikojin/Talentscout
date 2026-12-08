@@ -8,7 +8,7 @@ name: TalentScout Full Auto-Scour
 # Triggered manually via workflow_dispatch or weekly on Sunday at 06:15 UTC.
 on:
   schedule:
-    - cron: "15 6 * * 0"
+    - cron: "45 2 * * *"
   workflow_dispatch:
     inputs:
       mode:
